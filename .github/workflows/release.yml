@@ -152,3 +152,31 @@ jobs:
           gh release create "v$VERSION" dist/lcu-"$VERSION"-*.tar.gz dist/lcu-"$VERSION"-*.tar.gz.sha256 \
             scripts/portable/install.sh scripts/portable/uninstall.sh scripts/portable/env.conf \
             --target "$GITHUB_SHA" "${verify[@]}" --title "LCU $VERSION" --notes-file "docs/releases/$VERSION.md"
+
+  auto-release:
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    needs: [mac, linux]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: lcu-*
+          merge-multiple: true
+          path: dist
+      - name: Publish Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          VERSION=$(node --input-type=module -e "console.log((await import('./scripts/bundle.mjs')).VERSION)")
+          TAG="v$VERSION"
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" dist/lcu-"$VERSION"-*.tar.gz dist/lcu-"$VERSION"-*.tar.gz.sha256 \
+              scripts/portable/install.sh scripts/portable/uninstall.sh scripts/portable/env.conf --clobber
+          else
+            gh release create "$TAG" dist/lcu-"$VERSION"-*.tar.gz dist/lcu-"$VERSION"-*.tar.gz.sha256 \
+              scripts/portable/install.sh scripts/portable/uninstall.sh scripts/portable/env.conf \
+              --target "$GITHUB_SHA" --title "LCU $VERSION" --generate-notes
+          fi
