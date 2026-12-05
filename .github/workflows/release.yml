@@ -155,7 +155,7 @@ jobs:
 
   auto-release:
     if: github.event_name == 'push' && github.ref == 'refs/heads/main'
-    needs: [mac, linux]
+    needs: [darwin, linux]
     runs-on: ubuntu-latest
     permissions:
       contents: write
