@@ -2,7 +2,7 @@
 # 跨平台彻底无痕卸载脚本 (macOS + Linux)
 set -euo pipefail
 
-VENDOR_ROOT="${LCU_VENDOR_DIR:-$HOME/.local/share/lcu/vendor.noindex}"
+VENDOR_ROOT="${LCU_VENDOR_DIR:-$HOME/.local/share/lcu-vendor.noindex}"
 LCU_PREFIX="${LCU_PREFIX:-$HOME/.local/share/lcu}"
 BIN_DIR="${LCU_BIN_DIR:-$HOME/.local/bin}"
 OS_NAME="$(uname -s)"

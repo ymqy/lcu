@@ -1,10 +1,10 @@
 #!/usr/bin/env bash
 # 跨平台无痕安装脚本 (macOS arm64 / Linux arm64 / Linux x86_64)
-# 自动识别系统与架构，将官方 ChatGPT 运行时藏入 ~/.local/share/lcu/vendor.noindex，零污染安装 LCU。
+# 自动识别系统与架构，将官方 ChatGPT 运行时藏入 ~/.local/share/lcu-vendor.noindex，零污染安装 LCU。
 set -euo pipefail
 
 SCRIPT_DIR="$(cd -P -- "$(dirname -- "${BASH_SOURCE[0]:-$0}")" 2>/dev/null && pwd -P || pwd -P)"
-VENDOR_ROOT="${LCU_VENDOR_DIR:-$HOME/.local/share/lcu/vendor.noindex}"
+VENDOR_ROOT="${LCU_VENDOR_DIR:-$HOME/.local/share/lcu-vendor.noindex}"
 LCU_PREFIX="${LCU_PREFIX:-$HOME/.local/share/lcu}"
 BIN_DIR="${LCU_BIN_DIR:-$HOME/.local/bin}"
 
@@ -31,7 +31,7 @@ usage() {
 用法: ./install.sh [选项]
 
 自动识别当前系统与架构 (Darwin-arm64 / Linux-arm64 / Linux-x86_64)，
-把官方 ChatGPT 运行包藏入 ~/.local/share/lcu/vendor.noindex（不污染应用列表/启动台），并完成 LCU 安装。
+把官方 ChatGPT 运行包藏入 ~/.local/share/lcu-vendor.noindex（不污染应用列表/启动台），并完成 LCU 安装。
 
 选项:
   --agent <名称>       顺带注册到指定 AI 客户端（可重复传，如 claude-code / codex / antigravity / pi；不传则仅装运行时）
