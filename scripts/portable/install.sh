@@ -8,8 +8,12 @@ VENDOR_ROOT="${LCU_VENDOR_DIR:-$HOME/.local/share/lcu/vendor.noindex}"
 LCU_PREFIX="${LCU_PREFIX:-$HOME/.local/share/lcu}"
 BIN_DIR="${LCU_BIN_DIR:-$HOME/.local/bin}"
 
-# 支持通过同目录 env.conf 或环境变量提供在线下载源
+# 支持通过同目录 env.conf 或环境变量提供在线下载源，并提供内置默认值以支持 curl | bash 单独运行
 [ -f "$SCRIPT_DIR/env.conf" ] && . "$SCRIPT_DIR/env.conf"
+LCU_REPO_URL="${LCU_REPO_URL:-https://github.com/ymqy/lcu}"
+CHATGPT_APPCAST_URL="${CHATGPT_APPCAST_URL:-https://persistent.oaistatic.com/codex-app-prod/appcast.xml}"
+CHATGPT_DMG_URL="${CHATGPT_DMG_URL:-https://persistent.oaistatic.com/codex-app-prod/ChatGPT.dmg}"
+CHATGPT_LINUX_DEB_BASE="${CHATGPT_LINUX_DEB_BASE:-https://persistent.oaistatic.com/codex-app-prod/linux/deb/latest}"
 
 OFFLINE=0
 INSTALL_DEPS=0
