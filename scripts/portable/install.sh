@@ -429,24 +429,11 @@ EOF
     if [ -e /dev/tty ]; then
       echo ""
       read -r -p "👉 请在打开的系统设置中添加并开启权限后，按回车键触发首次运行时检查（或 Ctrl+C 跳过）: " _ </dev/tty || true
-      echo "==> 正在批量写入本机常用系统应用与第三方应用白名单..."
-      for bid in \
-        com.apple.finder com.apple.systempreferences com.apple.Safari com.apple.Terminal \
-        com.apple.calculator com.apple.Notes com.apple.reminders com.apple.iCal \
-        com.apple.mail com.apple.MobileSMS com.apple.Preview com.apple.TextEdit \
-        com.apple.ActivityMonitor com.apple.shortcuts com.apple.Photos com.apple.Music \
-        com.apple.Maps com.apple.weather com.apple.clock com.apple.Dictionary \
-        com.apple.VoiceMemos com.apple.screenshot.launcher com.apple.SystemProfiler
-      do
-        "$HOME/.local/bin/lcu" apps allow "$bid" >/dev/null 2>&1 || true
-      done
-      for app in /Applications/*.app "$HOME"/Applications/*.app; do
-        [ -d "$app" ] || continue
+      echo "==> 正在批量写入本机全部系统应用与第三方应用白名单..."
+      while IFS= read -r -d '' app; do
         bid=$(defaults read "$app/Contents/Info.plist" CFBundleIdentifier 2>/dev/null || true)
-        if [ -n "$bid" ] && [[ "$bid" != com.apple.* ]]; then
-          "$HOME/.local/bin/lcu" apps allow "$bid" >/dev/null 2>&1 || true
-        fi
-      done
+        [ -n "$bid" ] && "$HOME/.local/bin/lcu" apps allow "$bid" >/dev/null 2>&1 || true
+      done < <(find /System/Applications /Applications "$HOME/Applications" -maxdepth 2 -name "*.app" -print0 2>/dev/null)
       python3 - "$HOME/.local/bin/lcu" <<'PY' || true
 import json, subprocess, sys
 p = subprocess.Popen([sys.argv[1], "mcp"], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True)
