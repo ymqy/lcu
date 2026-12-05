@@ -321,14 +321,36 @@ allow and revoke ask for Touch ID or your login password; list does not.`;
 
 function parseCommand(words) {
   const [action, ...rest] = words;
-  if (!['list', 'allow', 'revoke'].includes(action)) throw new Error(`Unknown action '${action}'; use list, allow or revoke.`);
+  if (!['list', 'allow', 'allow-all', 'revoke'].includes(action)) throw new Error(`Unknown action '${action}'; use list, allow, allow-all or revoke.`);
   const options = { help: { type: 'boolean', short: 'h' }, ...(action === 'list' ? { json: { type: 'boolean' } } : {}) };
-  const { values, positionals } = parseArgs({ args: rest, options, allowPositionals: action !== 'list' });
+  const { values, positionals } = parseArgs({ args: rest, options, allowPositionals: !['list', 'allow-all'].includes(action) });
   if (values.help) return { action: 'help' };
-  if (action !== 'list' && positionals.length !== 1) {
+  if (!['list', 'allow-all'].includes(action) && positionals.length !== 1) {
     throw new Error(positionals.length ? `Unexpected argument '${positionals[1]}'.` : `Name the app to ${action}.`);
   }
   return { action, json: Boolean(values.json), app: positionals[0] };
+}
+
+async function allowAll(_args, { home }) {
+  const roots = ['/System/Applications', '/Applications', join(home ?? homedir(), 'Applications')];
+  const found = new Set();
+  const scan = (dir, depth) => {
+    if (depth > 2 || !isDirectory(dir)) return;
+    for (const entry of readdirSync(dir, { withFileTypes: true })) {
+      const full = join(dir, entry.name);
+      if (entry.isDirectory() && entry.name.endsWith('.app')) {
+        const res = spawnSync('defaults', ['read', join(full, 'Contents/Info.plist'), 'CFBundleIdentifier'], { encoding: 'utf8' });
+        const bid = res.status === 0 ? res.stdout.trim() : '';
+        if (bid && !FORBIDDEN[bid]) found.add(bid);
+      } else if (entry.isDirectory() && depth < 2) {
+        scan(full, depth + 1);
+      }
+    }
+  };
+  for (const r of roots) scan(r, 0);
+  const updated = await modify(storePath(home), (ids) => [...new Set([...ids, ...found])]);
+  say(`Approved ${found.size} local apps (total ${updated.length}).`);
+  return 0;
 }
 
 /** `lcu apps ARGV`; returns the exit status. */
@@ -356,7 +378,7 @@ export async function main(root, argv, { platform = process.platform, home, auth
     return 0;
   }
   try {
-    return await { list, allow, revoke }[args.action](args, { root, home, auth });
+    return await { list, allow, 'allow-all': allowAll, revoke }[args.action](args, { root, home, auth });
   } catch (error) {
     if (!(error instanceof AppsError)) throw error;
     warn(`lcu apps: ${error.message}`);
