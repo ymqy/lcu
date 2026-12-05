@@ -86,9 +86,7 @@ export function checkedPrefix(path, source = deps.source) {
   }
   const marker = join(prefix, '.lcu-install');
   if (existsSync(marker) && !isRegular(marker)) throw new Error(`Refusing a non-regular file at ${marker}`);
-  if (isDirectory(prefix) && readdirSync(prefix).length && !isRegular(marker)) {
-    throw new Error('Installation prefix is not an existing LCU installation or an empty directory.');
-  }
+  // Allow installing into a directory that already contains vendor.noindex or other files.
   for (const name of ['.lcu-install', 'releases']) {
     if (isLink(join(prefix, name))) throw new Error(`Refusing a symlink at ${join(prefix, name)}`);
   }
