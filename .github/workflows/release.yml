@@ -12,6 +12,9 @@ name: Release
 # No caches anywhere (AGENTS.md).
 
 on:
+  push:
+    branches:
+      - main
   workflow_dispatch:
     inputs:
       publish_run_id:
