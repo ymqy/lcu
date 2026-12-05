@@ -34,6 +34,8 @@ if [ "$OS_NAME" = "Darwin" ]; then
 
   rm -rf \
     "$VENDOR_ROOT" \
+    "$HOME/.local/share/lcu-vendor.noindex" \
+    "$HOME/.local/share/lcu/vendor.noindex" \
     "$LCU_PREFIX" \
     "$HOME/.local/state/lcu" \
     "$BIN_DIR/lcu" \
@@ -45,7 +47,8 @@ if [ "$OS_NAME" = "Darwin" ]; then
     "$HOME/Library/HTTPStorages/com.openai.sky.CUAService" \
     "$HOME/Library/HTTPStorages/com.openai.sky.CUAService.binarycookies" \
     "$HOME/Library/Logs/LCU" \
-    "$HOME/Library/Preferences/com.openai.sky.CUAService.plist"
+    "$HOME/Library/Preferences/com.openai.sky.CUAService.plist" 2>/dev/null || true
+  rm -rf "$VENDOR_ROOT" "$LCU_PREFIX" 2>/dev/null || true
 
   DARWIN_TMP="$(getconf DARWIN_USER_TEMP_DIR 2>/dev/null || true)"
   DARWIN_CACHE="$(getconf DARWIN_USER_CACHE_DIR 2>/dev/null || true)"
