@@ -426,9 +426,9 @@ EOF
     open "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility" || true
     open -R "$VENDOR_ROOT/ChatGPT.app" || true
     open -R "$HELPER_APP" || true
-    if [ -t 0 ]; then
+    if [ -e /dev/tty ]; then
       echo ""
-      read -r -p "👉 请在打开的系统设置中添加并开启权限后，按回车键触发首次运行时检查（或 Ctrl+C 跳过）: " _ || true
+      read -r -p "👉 请在打开的系统设置中添加并开启权限后，按回车键触发首次运行时检查（或 Ctrl+C 跳过）: " _ </dev/tty || true
       echo "==> 正在批量写入本机常用系统应用与第三方应用白名单..."
       for bid in \
         com.apple.finder com.apple.systempreferences com.apple.Safari com.apple.Terminal \
