@@ -249,6 +249,15 @@ install_mac_app() {
         | grep -Eo 'https://[^"]+ChatGPT-darwin-arm64-[0-9.]+\.zip' \
         | head -n 1 || true)"
     fi
+    if [ -n "$zip_url" ] && [ -d "$VENDOR_ROOT/ChatGPT.app" ]; then
+      local local_ver remote_ver
+      local_ver="$(defaults read "$VENDOR_ROOT/ChatGPT.app/Contents/Info.plist" CFBundleShortVersionString 2>/dev/null || defaults read "$VENDOR_ROOT/ChatGPT.app/Contents/Info.plist" CFBundleVersion 2>/dev/null || true)"
+      remote_ver="$(printf '%s' "$zip_url" | grep -Eo '[0-9]+\.[0-9]+\.[0-9]+' | head -n 1 || true)"
+      if [ -n "$local_ver" ] && [ "$local_ver" = "$remote_ver" ]; then
+        info "本地 ChatGPT.app ($local_ver) 已是最新版，跳过下载。"
+        return 0
+      fi
+    fi
     if [ -n "$zip_url" ]; then
       info "正在下载官方免挂载压缩包: ${zip_url##*/} ..."
       zip_src="$WORK_TMP/ChatGPT-darwin-arm64.zip"
