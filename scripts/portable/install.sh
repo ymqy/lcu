@@ -3,7 +3,7 @@
 # 自动识别系统与架构，将官方 ChatGPT 运行时藏入 ~/.local/share/lcu/vendor.noindex，零污染安装 LCU。
 set -euo pipefail
 
-SCRIPT_DIR="$(cd -P -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)"
+SCRIPT_DIR="$(cd -P -- "$(dirname -- "${BASH_SOURCE[0]:-$0}")" 2>/dev/null && pwd -P || pwd -P)"
 VENDOR_ROOT="${LCU_VENDOR_DIR:-$HOME/.local/share/lcu/vendor.noindex}"
 LCU_PREFIX="${LCU_PREFIX:-$HOME/.local/share/lcu}"
 BIN_DIR="${LCU_BIN_DIR:-$HOME/.local/bin}"
