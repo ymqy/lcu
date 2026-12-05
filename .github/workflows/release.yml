@@ -147,4 +147,5 @@ jobs:
           verify=()
           if [ "$GITHUB_REF_TYPE" = tag ]; then verify=(--verify-tag); fi
           gh release create "v$VERSION" dist/lcu-"$VERSION"-*.tar.gz dist/lcu-"$VERSION"-*.tar.gz.sha256 \
+            scripts/portable/install.sh scripts/portable/uninstall.sh scripts/portable/env.conf \
             --target "$GITHUB_SHA" "${verify[@]}" --title "LCU $VERSION" --notes-file "docs/releases/$VERSION.md"
