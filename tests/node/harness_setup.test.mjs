@@ -1,11 +1,12 @@
 // Registration boundaries for the Oh My Pi, Hermes and DeepSeek Harness native harness packages and the Junie files.
 import assert from 'node:assert/strict';
 import { existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, symlinkSync } from 'node:fs';
-import { ANTIGRAVITY_HOOK_NAME, ANTIGRAVITY_HOOKS, DSH_PACKAGE, dshDesktopListed, isAntigravityHook, isJunieHook, JUNIE_HOOKS } from '../../lcu/harness_setup.mjs';
+import { ANTIGRAVITY_HOOK_NAME, ANTIGRAVITY_HOOKS, DEVIN_DESCRIPTION, DEVIN_HOOKS, DEVIN_TOOL_MATCHER, DSH_PACKAGE, dshDesktopListed, isAntigravityHook, isDevinHook, isJunieHook, JUNIE_HOOKS } from '../../lcu/harness_setup.mjs';
 import { join, resolve } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 
 import * as setup from '../../lcu/setup.mjs';
+import { parseJsonc } from '../../lcu/jsonc.mjs';
 import { output, override, posixTests, REPO, result, temporary, write } from './fixtures.mjs';
 
 const test = posixTests('the fake OMP, Hermes and DSH CLIs are sh scripts');
@@ -22,6 +23,7 @@ function fixture(t, releaseName = 'release') {
   write(join(release, 'adapters/dsh/plugin.mjs'), 'export function apply() {}');
   write(join(release, 'adapters/junie.mjs'), '// relay');
   write(join(release, 'adapters/antigravity.mjs'), '// relay');
+  write(join(release, 'adapters/devin.mjs'), '// relay');
   const tools = join(root, 'tools');
   write(join(tools, 'node/bin/node'), '#!/bin/sh\n', 0o755);
   write(join(tools, 'node_modules/skills/bin/cli.mjs'));
@@ -253,6 +255,8 @@ test('the DSH Desktop check matches the app, not the dsh CLI that runs on the sa
 });
 
 const readJson = (path) => JSON.parse(readFileSync(path, 'utf8'));
+const readJsonc = (path) => parseJsonc(readFileSync(path, 'utf8'));
+const sq = (value) => (value.includes(' ') ? `'${value}'` : value);
 
 test('Junie registers the relay in mcp.json and its hooks in config.json, keeping everything else', async (t) => {
   const f = fixture(t);
@@ -330,7 +334,6 @@ test('Antigravity registers the relay in mcp_config.json and hooks in hooks.json
       command: node,
       args: [adapter, ...f.command],
       timeoutSeconds: 3_600,
-      tools: { js: { eager: true }, js_reset: { eager: true } },
     },
   });
   const hooks = readJson(hooksPath);
@@ -355,13 +358,30 @@ test('Antigravity registers the relay in mcp_config.json and hooks in hooks.json
 
 test('Antigravity setup replaces earlier release hooks and refuses malformed files without editing', async (t) => {
   const f = fixture(t, 'release with space');
+  const mcpPath = join(f.home, '.gemini/config/mcp_config.json');
   const hooksPath = join(f.home, '.gemini/config/hooks.json');
   const old = { type: 'command', command: "/old/node '/opt/lcu/0.13.9 x/adapters/antigravity.mjs' --hook", timeout: 30 };
   assert.ok(isAntigravityHook(old));
   assert.ok(isAntigravityHook({ command: '/x/adapters/antigravity.mjs --hook' }));
   assert.ok(!isAntigravityHook({ type: 'command', command: '/x/adapters/antigravity.mjs --hook --other' }));
+  // Earlier releases (0.14.0-0.16.1) wrote per-tool eager flags; rerunning setup strips them while keeping other servers.
+  write(mcpPath, JSON.stringify({
+    mcpServers: {
+      other: { command: 'keep-me' },
+      lcu: { command: '/old/node', args: ['/old/antigravity.mjs'], timeoutSeconds: 3_600, tools: { js: { eager: true }, js_reset: { eager: true } } },
+    },
+  }));
   write(hooksPath, JSON.stringify({ lcu: { Stop: [old, { type: 'command', command: 'mine' }] } }));
   assert.deepEqual(await f.configure('antigravity'), []);
+  const servers = readJson(mcpPath).mcpServers;
+  assert.deepEqual(servers, {
+    other: { command: 'keep-me' },
+    lcu: {
+      command: join(f.tools, 'node/bin/node'),
+      args: [join(f.release, 'adapters/antigravity.mjs'), ...f.command],
+      timeoutSeconds: 3_600,
+    },
+  });
   const stop = readJson(hooksPath).lcu.Stop;
   assert.equal(stop.length, 2);
   assert.deepEqual(stop[0], { type: 'command', command: 'mine' });
@@ -380,6 +400,105 @@ test('the Antigravity hook table agrees with the relay', () => {
   assert.deepEqual(JSON.parse(table), ANTIGRAVITY_HOOKS);
   const events = /HOOK_EVENTS = \{([^}]*)\}/.exec(relay)[1].match(/(\w+):/g).map((key) => key.slice(0, -1));
   assert.deepEqual(events, Object.keys(ANTIGRAVITY_HOOKS));
+});
+
+test('Devin registers the relay and hooks at user scope, preserving other settings, XDG_CONFIG_HOME, and JSONC values', async (t) => {
+  const f = fixture(t, 'release with space');
+  const mcpPath = join(f.home, '.config/devin/mcp_config.json');
+  const configPath = join(f.home, '.config/devin/config.json');
+  write(mcpPath, '// comment\n{"mcpServers":{"other":{"command":"keep-me"},"lcu":{"command":"old","url":"https://stale.example/mcp","transport":"http","headers":{"X-Old":"1"},"env":{"LCU_APPROVED_ORIGINS":"[\\\"http://localhost:3000\\\"]"},"disabledTools":[]},},}\n');
+  const mine = { type: 'command', command: './mine.sh', timeout: 5 };
+  write(configPath, JSON.stringify({ theme_mode: 'dark', hooks: { PreToolUse: [{ matcher: 'exec', hooks: [mine] }] } }));
+  assert.deepEqual(await f.configure('devin'), []);
+  const node = join(f.tools, 'node/bin/node');
+  const adapter = join(f.release, 'adapters/devin.mjs');
+  assert.deepEqual(readJsonc(mcpPath).mcpServers, {
+    other: { command: 'keep-me' },
+    lcu: {
+      command: node,
+      args: [adapter, ...f.command],
+      description: DEVIN_DESCRIPTION,
+      env: { LCU_APPROVED_ORIGINS: '["http://localhost:3000"]' },
+      disabledTools: [],
+    },
+  });
+  assert.ok(readFileSync(mcpPath, 'utf8').startsWith('// comment\n'), 'JSONC comments outside managed values are preserved');
+  const config = readJsonc(configPath);
+  assert.equal(config.theme_mode, 'dark');
+  assert.deepEqual(config.hooks.PreToolUse[0], { matcher: 'exec', hooks: [mine] });
+  const ours = (timeout) => ({ type: 'command', command: `${node} ${sq(adapter)} --hook`, timeout });
+  assert.deepEqual(config.hooks.PreToolUse[1], { matcher: DEVIN_TOOL_MATCHER, hooks: [ours(10)] });
+  for (const [event, timeout] of Object.entries(DEVIN_HOOKS)) {
+    if (event !== 'PreToolUse') assert.deepEqual(config.hooks[event], [{ hooks: [ours(timeout)] }]);
+  }
+  assert.match(f.seen.out, /Devin: MCP server registered in .*mcp_config\.json; turn hooks in .*config\.json\./);
+  const bytes = [readFileSync(mcpPath, 'utf8'), readFileSync(configPath, 'utf8')];
+  assert.deepEqual(await f.configure('devin'), []);
+  assert.deepEqual([readFileSync(mcpPath, 'utf8'), readFileSync(configPath, 'utf8')], bytes);
+
+  const xdg = join(f.root, 'xdg');
+  const xdgMcp = join(xdg, 'devin/mcp_config.json');
+  write(xdgMcp, JSON.stringify({ mcpServers: { lcu: { command: 'old', description: 'Custom LCU note' } } }));
+  assert.deepEqual(await f.configure('devin', { env: { XDG_CONFIG_HOME: xdg } }), []);
+  assert.equal(readJsonc(xdgMcp).mcpServers.lcu.description, 'Custom LCU note');
+  assert.ok(existsSync(join(xdg, 'devin/config.json')));
+  await assert.rejects(f.configure('devin', { env: { XDG_CONFIG_HOME: 'relative/config' } }), /XDG_CONFIG_HOME must be absolute/);
+});
+
+test('Devin project scope writes local .devin MCP config and hooks, and replaces only its own hooks', async (t) => {
+  const f = fixture(t, 'release with space');
+  assert.deepEqual(await f.configure('devin', { scope: 'project' }), []);
+  const node = join(f.tools, 'node/bin/node');
+  const adapter = join(f.release, 'adapters/devin.mjs');
+  const mcpPath = join(f.project, '.devin/mcp_config.local.json');
+  const hooksPath = join(f.project, '.devin/config.local.json');
+  assert.deepEqual(readJsonc(mcpPath).mcpServers.lcu, { command: node, args: [adapter, ...f.command], description: DEVIN_DESCRIPTION });
+  const expected = (timeout) => ({ type: 'command', command: `${node} ${sq(adapter)} --hook`, timeout });
+  assert.deepEqual(readJsonc(hooksPath).hooks.Stop, [{ hooks: [expected(DEVIN_HOOKS.Stop)] }]);
+  const old = { type: 'command', command: `/old/node '${join(f.root, 'old release/adapters/devin.mjs')}' --hook`, timeout: 60 };
+  assert.ok(isDevinHook(old));
+  write(hooksPath, JSON.stringify({ hooks: { Stop: [{ hooks: [old, { type: 'command', command: 'mine' }] }] } }));
+  assert.deepEqual(await f.configure('devin', { scope: 'project' }), []);
+  const stop = readJsonc(hooksPath).hooks.Stop;
+  assert.deepEqual(stop[0], { hooks: [{ type: 'command', command: 'mine' }] });
+  assert.deepEqual(stop[1], { hooks: [expected(DEVIN_HOOKS.Stop)] });
+});
+
+test('Devin setup refuses a disabled existing lcu server without editing it', async (t) => {
+  const f = fixture(t);
+  const mcpPath = join(f.home, '.config/devin/mcp_config.json');
+  for (const server of [
+    { command: 'old', disabled: true, env: { KEEP: '1' } },
+    { command: 'old', disabledTools: ['js'] },
+    { command: 'old', disabledTools: ['js_reset'] },
+  ]) {
+    const content = JSON.stringify({ mcpServers: { lcu: server } });
+    write(mcpPath, content);
+    const [[, , message]] = await f.configure('devin');
+    assert.match(message, /disabled|hides required/, message);
+    assert.equal(readFileSync(mcpPath, 'utf8'), content);
+  }
+});
+
+test('Devin setup refuses malformed hook files without editing them', async (t) => {
+  const f = fixture(t);
+  const configPath = join(f.home, '.config/devin/config.json');
+  for (const content of ['[]', '{"hooks": []}', '{"hooks": {"Stop": {}}}', '{"hooks": {"Stop": [{"command": "x"}]}}']) {
+    write(configPath, content);
+    const [[, , message]] = await f.configure('devin');
+    assert.match(message, /Devin/);
+    assert.equal(readFileSync(configPath, 'utf8'), content);
+  }
+});
+
+test('the Devin hook table and tool matcher agree with the relay', () => {
+  const relay = readFileSync(join(REPO, 'adapters/devin.mjs'), 'utf8');
+  const table = /HOOK_TIMEOUTS = (\{[^}]*\})/.exec(relay)[1].replace(/(\w+):/g, '"$1":').replace(/,(\s*\})/g, '$1');
+  assert.deepEqual(JSON.parse(table), DEVIN_HOOKS);
+  const events = /HOOK_EVENTS = \{([^}]*)\}/.exec(relay)[1].match(/(\w+):/g).map((key) => key.slice(0, -1));
+  assert.deepEqual(events, Object.keys(DEVIN_HOOKS));
+  const matcher = /DEVIN_TOOL_MATCHER = '([^']+)'/.exec(relay)[1];
+  assert.equal(matcher, DEVIN_TOOL_MATCHER);
 });
 
 test('Grok installs its local plugin once, refreshes its launch paths and protects a foreign registration', async t => {

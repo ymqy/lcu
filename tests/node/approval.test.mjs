@@ -6,6 +6,7 @@ import { join } from 'node:path';
 import * as approval from '../../lcu/approval.mjs';
 import * as visibility from '../../lcu/claude_visibility.mjs';
 import * as setup from '../../lcu/setup.mjs';
+import { parseJsonc } from '../../lcu/jsonc.mjs';
 import { REPO, output, override, posixTests, result, temporary, write } from './fixtures.mjs';
 
 const test = posixTests('fake launchers and harness CLIs are sh scripts, and accounts carry POSIX uid/gid');
@@ -432,5 +433,46 @@ test('Antigravity: auto adds exact mcp(lcu/js) and mcp(lcu/js_reset) rules, keep
     write(path, content);
     assert.throws(() => agy('auto'), Error, content);
     assert.equal(readFileSync(path, 'utf8'), content);
+  }
+});
+
+test('Devin: auto adds exact MCP tool rules, preserves existed across repeats, honors XDG_CONFIG_HOME, and ask removes only what LCU added', (t) => {
+  const home = temporary(t);
+  const project = join(home, 'project');
+  const xdg = join(home, 'xdg');
+  mkdirSync(project);
+  const apply = (mode, scope = 'user', env = {}) => approval.apply(mode, 'devin', home, { scope, project, env });
+  const user = approval.devinSettingsPath(home, 'user', project);
+  const local = approval.devinSettingsPath(home, 'project', project);
+  assert.equal(user, join(home, '.config/devin/config.json'));
+  assert.equal(local, join(project, '.devin/config.local.json'));
+  assert.equal(approval.devinSettingsPath(home, 'user', project, { XDG_CONFIG_HOME: xdg }), join(xdg, 'devin/config.json'));
+  assert.throws(() => approval.devinSettingsPath(home, 'project', null), /project directory/);
+  assert.equal(apply('ask'), 'unchanged (no settings file)');
+  assert.match(apply('auto'), /added `mcp__lcu__js`, `mcp__lcu__js_reset`/);
+  assert.match(apply('auto'), /unchanged/);
+  assert.deepEqual(JSON.parse(readFileSync(user, 'utf8')).permissions.allow, ['mcp__lcu__js', 'mcp__lcu__js_reset']);
+  assert.match(apply('ask'), /removed/);
+  assert.equal(existsSync(user), false);
+
+  for (const initial of ['{}', '']) {
+    write(user, initial);
+    assert.match(apply('auto'), /added/);
+    assert.match(apply('ask'), /removed/);
+    assert.equal(existsSync(user), true, 'a pre-existing settings file must not be deleted');
+    assert.deepEqual(JSON.parse(readFileSync(user, 'utf8')), {});
+  }
+
+  const original = { permissions: { allow: ['mcp__browse__*', 'mcp__lcu__js'], deny: ['exec'] }, hooks: { Stop: [] } };
+  write(local, `// user comment\n${setup.json(original)}`);
+  assert.match(apply('auto', 'project'), /added/);
+  assert.deepEqual(parseJsonc(readFileSync(local, 'utf8')).permissions.allow,
+    ['mcp__browse__*', 'mcp__lcu__js', 'mcp__lcu__js_reset']);
+  assert.match(apply('ask', 'project'), /kept your own `mcp__lcu__js`/);
+  assert.deepEqual(parseJsonc(readFileSync(local, 'utf8')), original);
+  for (const content of ['[]', '{"permissions": []}', '{"permissions": {"allow": "x"}}', '{"permissions": {"allow": [1]}}']) {
+    write(local, content);
+    assert.throws(() => apply('auto', 'project'), Error, content);
+    assert.equal(readFileSync(local, 'utf8'), content);
   }
 });

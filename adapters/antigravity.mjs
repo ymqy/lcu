@@ -1,15 +1,17 @@
 // Antigravity relay: a stdio MCP server for Google Antigravity (CLI, App, IDE) in front of the original runtime,
 // through the shared client. Antigravity writes MCP initialization instructions to disk instead of injecting them
-// into the model context, rejects eager tools whose input schema has a top-level `oneOf` (which conflicts with
-// Antigravity's injected `toolSummary` field), and Antigravity CLI 1.5.11 cancels `elicitation/create` requests
-// immediately even though it advertises elicitation support. Antigravity's own command hooks (`antigravity.mjs
-// --hook`, installed by `lcu setup --agent antigravity`) reach this relay over a private Unix socket named for the
-// Antigravity process that runs both: they deliver the original instructions once per conversation through
-// `injectSteps` and end turns on `Stop` (while preserving concurrent conversations and subagents using Antigravity's
-// per-call `_meta["antigravity.google/conversation_id"]`). Native-app approvals are forwarded as a form when the
-// client advertises form elicitation; when the client cancels or cannot show the prompt, the call result tells the
-// model to run `lcu apps allow <App>` itself (Touch ID or password, lasting until revoked) and to offer `lcu apps
-// revoke <App>` when its task is done.
+// into the model context, rejects MCP tools marked eager whose input schema has a top-level `oneOf` (which conflicts
+// with Antigravity's injected `toolSummary` field), and Antigravity CLI 1.5.11 cancels `elicitation/create` requests
+// immediately even though it advertises elicitation support. The original `js` description also carries
+// `@oai/cua-repl`'s task-completion section, whose `::browser-complete` directive only the ChatGPT desktop UI
+// acts on, so the shared client lists `js` without that exact section (`stripBrowserComplete`). Antigravity's own
+// command hooks (`antigravity.mjs --hook`, installed by `lcu setup --agent antigravity`) reach this relay over a
+// private Unix socket named for the Antigravity process that runs both: they deliver the original instructions
+// once per conversation through `injectSteps` and end turns on `Stop` (while preserving concurrent conversations
+// and subagents using Antigravity's per-call `_meta["antigravity.google/conversation_id"]`). Native-app approvals
+// are forwarded as a form when the client advertises form elicitation; when the client cancels or cannot show the
+// prompt, the call result tells the model to run `lcu apps allow <App>` itself (Touch ID or password, lasting
+// until revoked) and to offer `lcu apps revoke <App>` when its task is done.
 import { readFileSync } from 'node:fs';
 import {
   APPROVAL_TIMEOUT_MS,
@@ -66,6 +68,7 @@ export function stopEventOf(terminationReason) {
 export function runAntigravityRelay({ env = process.env, directory = controlDirectory({ env }), ...options } = {}) {
   return runHookRelay({
     ...options, env, directory, name: 'antigravity', host: 'Antigravity', approvalReason: APPROVAL_REASON,
+    stripBrowserComplete: true,
     harness: (relay) => {
       const { client, sessions, fallback, stateOf, finish, noteApproval } = relay;
       // Most recently observed conversation id from hooks (used only when `_meta` omits `conversation_id`).

@@ -495,6 +495,7 @@ NEW_HARNESSES = {
     'junie': '.junie/',
     # Antigravity (docs/ADAPTERS.md#antigravity): `--agent all` includes it; setup only writes its files, no command runs.
     'antigravity': '.gemini/',
+    'devin': '.config/devin/',
 }
 
 

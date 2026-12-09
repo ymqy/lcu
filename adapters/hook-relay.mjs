@@ -1,5 +1,5 @@
 // Hook relay: the parts shared by relays for harnesses whose MCP client cannot carry LCU's turn identity or
-// instructions, and whose own command hooks fill the gap (Junie, Antigravity, Grok). The relay is a stdio MCP server in
+// instructions, and whose own command hooks fill the gap (Junie, Antigravity, Grok, Devin). The relay is a stdio MCP server in
 // front of the original runtime, through the shared client; for a harness with hooks it listens on a private Unix
 // socket named for the harness process that started it. That process also runs the hooks, so a hook finds the relay by walking up its
 // own ancestors, and tells it where turns start and end. Each harness supplies what differs: how hooks map to
@@ -102,22 +102,28 @@ export async function elicitThroughClient(relay, params, { signal } = {}) {
 
 /**
  * Run a hook relay on stdio. `hostPid` is the harness process that started it, which also runs the hooks;
- * `createClient` (tests) replaces createCuaClient; `hint(app, lcu)` (optional) replaces the approval hint.
+ * `createClient` (tests) replaces createCuaClient; `hint(app, lcu)` (optional) replaces the approval hint;
+ * `stripBrowserComplete` is passed to createCuaClient; `listenEarly` opens the hook
+ * socket before `client.connect()` finishes so startup hooks can wait on `relay.waitReady()`.
  * `harness(relay)` returns the harness's own parts:
  * - `onHook(request)`: answers one parsed hook request; its result goes back to the hook. Without it the relay
  *   opens no socket and needs no `directory`;
  * - `onElicitation(params, extra)`: answers an elicitation of the original runtime;
  * - `sessionOf(callParams)`: the session a tool call belongs to, or undefined for the relay's fallback;
  * - `turnIdOf()`: an active ID supplied by a host with numbered prompt hooks (optional);
- * - `describeTool(tool)`: the descriptor listed for an original public tool (optional).
+ * - `describeTool(tool)`: the descriptor listed for an original public tool (optional);
+ * - `formatResult(sessionId, tool, result)`: reorder or wrap a tool result before returning to the host (optional);
+ * - `onCallStart(sessionId, turn)` / `onCallEnd(sessionId, { turn, aborted, error })`: notified around each accepted tool call once its turn is open (optional; may return a promise);
+ * - `onClose()`: notified when the relay begins shutting down (optional).
  * Resolves to `{server, socketPath, sessions, close, done}`; `done` settles once the relay has closed.
  * `relay` holds `client`, `server` (once connected), `sessions`, `fallback` (the session id used before any hook
- * names one), and `stateOf`, `finish`, `noteApproval`.
+ * names one), `isReady`, `waitReady(timeoutMs)`, `stateOf`, `finish`, `scheduleFinish`, and `noteApproval`.
  */
 export async function runHookRelay({
   name, host, approvalReason, command, cwd, env = process.env, hostPid = process.ppid, directory,
   shutdownDrainMs = SHUTDOWN_DRAIN_TIMEOUT_MS, createClient = createCuaClient, harness: setup,
-  hint = (app, lcu) => approvalHint(app, lcu, approvalReason),
+  hint = (app, lcu) => approvalHint(app, lcu, approvalReason), stripBrowserComplete = false,
+  listenEarly = false,
 }) {
   // Session id -> { active: {turnId, calls}, pending: {turnId, event}, cleaning, told }.
   const sessions = new Map();
@@ -132,6 +138,7 @@ export async function runHookRelay({
     command, cwd, env, adapter: name,
     allowedOrigins: env.LCU_APPROVED_ORIGINS ? JSON.parse(env.LCU_APPROVED_ORIGINS) : [],
     onElicitation: (params, extra) => harness.onElicitation(params, extra),
+    stripBrowserComplete,
   });
 
   const stateOf = (sessionId) => {
@@ -196,8 +203,31 @@ export async function runHookRelay({
     if (inFlight.size === 1) for (const call of inFlight) call.add(app);
   }
 
+  let readyState = false;
+  let resolveReady;
+  const readyPromise = new Promise(resolve => { resolveReady = resolve; });
+  const markReady = (ok) => {
+    if (ok) readyState = true;
+    resolveReady?.(Boolean(ok));
+    resolveReady = undefined;
+  };
+  const waitReady = (timeoutMs = 5_000) => {
+    if (readyState) return Promise.resolve(true);
+    let timer;
+    return Promise.race([
+      readyPromise,
+      new Promise(resolve => { timer = setTimeout(() => resolve(false), timeoutMs); timer.unref?.(); }),
+    ]).finally(() => clearTimeout(timer));
+  };
+
+  const scheduleFinish = (sessionId, event) => {
+    void finish(sessionId, event).catch(() => {});
+  };
+
   const relay = {
-    client, sessions, fallback: `${name}-${randomUUID()}`, stateOf, finish, noteApproval,
+    client, sessions, fallback: `${name}-${randomUUID()}`, stateOf, finish, scheduleFinish, noteApproval,
+    isReady: () => readyState,
+    waitReady,
     get server() { return server; },
   };
   harness = setup(relay);
@@ -242,6 +272,8 @@ export async function runHookRelay({
   let closed;
   const done = new Promise(resolve => { closed = resolve; });
   const close = () => shutdown ??= (async () => {
+    markReady(false);
+    harness.onClose?.();
     if (control) {
       control.close();
       rmSync(socketPath, { force: true });
@@ -255,15 +287,20 @@ export async function runHookRelay({
     closed();
   })();
 
+  const startControl = async () => {
+    if (!control) return;
+    await new Promise((resolve, reject) => {
+      control.once('error', reject);
+      control.listen(socketPath, resolve);
+    });
+    chmodSync(socketPath, 0o600);
+  };
+
   try {
+    if (listenEarly) await startControl();
     await client.connect();
-    if (control) {
-      await new Promise((resolve, reject) => {
-        control.once('error', reject);
-        control.listen(socketPath, resolve);
-      });
-      chmodSync(socketPath, 0o600);
-    }
+    markReady(true);
+    if (!listenEarly) await startControl();
     server = new Server({ name: `lcu-${name}-relay`, version: '0.1.0' }, {
       capabilities: { tools: {} },
       instructions: client.instructions,
@@ -278,10 +315,14 @@ export async function runHookRelay({
       const approvals = new Set();
       turn.calls++;
       inFlight.add(approvals);
+      harness.onCallStart?.(sessionId, turn);
+      let callError;
+      let aborted = false;
       try {
-        const result = await persistAudioContent(await client.call(tool, args, {
+        const base = await persistAudioContent(await client.call(tool, args, {
           sessionId, turnId: turn.turnId, toolCallId: randomUUID(), signal: extra.signal,
         }));
+        const result = harness.formatResult ? harness.formatResult(sessionId, tool, base) : base;
         const added = [...approvals].map(app => ({ type: 'text', text: hint(app, lcu) }));
         // A session whose first prompt no hook could reach (the relay started later) gets the original
         // instructions with its first call result instead, once. They go first: a harness may save a long result
@@ -294,9 +335,14 @@ export async function runHookRelay({
         }
         if (!added.length && !leading.length) return result;
         return { ...result, content: [...leading, ...(result.content ?? []), ...added] };
+      } catch (error) {
+        callError = error;
+        aborted = Boolean(extra.signal?.aborted);
+        throw error;
       } finally {
         inFlight.delete(approvals);
         turn.calls--;
+        await harness.onCallEnd?.(sessionId, { turn, aborted, error: callError });
       }
     });
     server.onclose = () => { void close(); };

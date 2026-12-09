@@ -31,7 +31,7 @@ claude plugin install lcu@lcu
 
 - **Desktop apps:** read windows, click, type, and take screenshots.
 - **Chrome, when enabled:** read and control tabs through the official extension, with site approval.
-- **In your harness:** adapters are available for Pi, Codex CLI, and Claude Code, with experimental Oh My Pi, Hermes, DeepSeek Harness, Junie, Antigravity and [Grok CLI on macOS](docs/ADAPTERS.md#grok-cli) integrations. With Junie (and Antigravity CLI, which currently cancels MCP elicitation), app approvals are permanent until revoked: when the host cannot show LCU's per-app prompt, the model is told to run `lcu apps allow <App>` itself and each approval lasts until `lcu apps revoke <App>`. See [setup and verification limits](docs/ADAPTERS.md).
+- **In your harness:** adapters are available for Pi, Codex CLI, and Claude Code, with experimental Oh My Pi, Hermes, DeepSeek Harness, Junie, Antigravity, Devin and [Grok CLI on macOS](docs/ADAPTERS.md#grok-cli) integrations. With Junie and Antigravity CLI (which do not show MCP elicitation prompts) and Devin CLI (whose direct `devin acp` mode declined them without showing a prompt; its interactive TUI is untested), app approvals are permanent until revoked: when the host cannot show LCU's per-app prompt, the model is told to run `lcu apps allow <App>` itself and each approval lasts until `lcu apps revoke <App>`. See [setup and verification limits](docs/ADAPTERS.md).
 - **Any other MCP client:** register `lcu mcp` as a stdio server (for example in Amp). It shows app approvals through MCP form elicitation, or, on macOS, tells the agent to run `lcu apps allow <App>` when the client cannot. See [Other MCP clients](docs/INSTALLATION.md#other-mcp-clients).
 
 ## Approve apps from Claude, natively
@@ -148,5 +148,15 @@ In interactive Pi, `/lcu stop` requests original Computer Use Stop for a selecte
 - [Harness adapters](docs/ADAPTERS.md): custom clients, approvals, lifecycle, and result handling.
 - [Verification](docs/PARITY-STATUS.md): tested behavior and remaining gaps.
 - [Development](docs/DEVELOPMENT.md): source builds and isolated desktop tests.
+
+## Sponsors
+
+Amont Labs is independent. If LCU is useful to you, [sponsor it](https://github.com/sponsors/amontlabs).
+
+<!-- sponsors-partners --><!-- sponsors-partners -->
+
+<!-- sponsors-teams --><!-- sponsors-teams -->
+
+<!-- sponsors-companies --><!-- sponsors-companies -->
 
 LCU is [MIT licensed](LICENSE). Release archives contain LCU and third-party setup dependencies. The OpenAI app and its instructions come from your local installation and retain their own terms; see [dependency provenance](docs/PROVENANCE.md).

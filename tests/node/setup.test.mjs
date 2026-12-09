@@ -629,24 +629,39 @@ test('Windows setup configures only the signed-in account, in a direct session, 
   assert.throws(() => check('--export', join(home, 'x')), /portable export is not implemented/);
 });
 
-test('Windows setup leaves out Junie and Antigravity: all and auto skip them, and naming one fails validation', (t) => {
+test('Windows setup leaves out Junie, Antigravity and Devin: all and auto skip them, and naming one fails validation', (t) => {
   const home = temporary(t);
   mkdirSync(join(home, '.gemini/antigravity'), { recursive: true });
   mkdirSync(join(home, '.junie'), { recursive: true });
+  mkdirSync(join(home, '.config/devin'), { recursive: true });
   override(t, setup.seams, 'which', () => null);
   override(t, setup.seams, 'account', () => ({ name: 'Alice', uid: null, gid: null, home }));
   const check = (...argv) => setup.validate(setup.parse(['--prefix', '/Users/alice/AppData/Local/LCU', ...argv]));
   override(t, process, 'platform', 'win32');
   const all = check('--agent', 'all').names;
   assert.ok(all.includes('codex'));
-  assert.ok(!all.includes('antigravity') && !all.includes('junie'));
-  assert.deepEqual(setup.detect(home).filter((name) => ['junie', 'antigravity'].includes(name)), []);
+  assert.ok(!all.includes('antigravity') && !all.includes('junie') && !all.includes('devin'));
+  assert.deepEqual(setup.detect(home).filter((name) => ['junie', 'antigravity', 'devin'].includes(name)), []);
   assert.throws(() => check('--agent', 'antigravity'), /^Error: Antigravity cannot be set up on Windows yet\.$/);
   assert.throws(() => check('--agent', 'agy'), /Antigravity cannot be set up on Windows yet/);
   assert.throws(() => check('--agent', 'codex', '--agent', 'junie'), /Junie cannot be set up on Windows yet/);
+  assert.throws(() => check('--agent', 'devin'), /^Error: Devin cannot be set up on Windows yet\.$/);
   override(t, process, 'platform', 'darwin');
-  assert.deepEqual(setup.detect(home).filter((name) => ['junie', 'antigravity'].includes(name)), ['junie', 'antigravity']);
+  assert.deepEqual(setup.detect(home, {}).filter((name) => ['junie', 'antigravity', 'devin'].includes(name)), ['junie', 'antigravity', 'devin']);
   assert.deepEqual(setup.supportedClients(), Object.keys(setup.CLIENTS));
+});
+
+test('auto detection finds Devin under an absolute XDG_CONFIG_HOME, as registration does', (t) => {
+  const home = temporary(t);
+  const xdg = join(home, 'custom-config');
+  mkdirSync(join(xdg, 'devin'), { recursive: true });
+  override(t, setup.seams, 'which', () => null);
+  override(t, process, 'platform', 'darwin');
+  assert.ok(setup.detect(home, { XDG_CONFIG_HOME: xdg }).includes('devin'));
+  assert.ok(!setup.detect(home, {}).includes('devin'));
+  assert.ok(!setup.detect(home, { XDG_CONFIG_HOME: 'custom-config' }).includes('devin'));
+  mkdirSync(join(home, '.config/devin'), { recursive: true });
+  assert.ok(setup.detect(home, { XDG_CONFIG_HOME: 'custom-config' }).includes('devin'));
 });
 
 test('Linux setup leaves out Grok: all skips it, and naming it fails validation', (t) => {
@@ -901,6 +916,44 @@ test('Antigravity setup supports agy alias, project scope, warning confirmation 
   assert.ok(run.err.includes(setup.ANTIGRAVITY_APPROVAL_WARNING));
   assert.deepEqual(f.prompts, []);
   assert.deepEqual(f.registered.map((entry) => entry.names), [['antigravity']]);
+});
+
+test('Devin setup warns that CLI approvals fall back to lasting app grants and asks to continue unless --yes', async (t) => {
+  const answers = { crossTurn: 'n', apply: 'y', devin: 'n' };
+  const devinFixture = () => {
+    const f = interactiveFixture(t, answers);
+    override(t, setup.seams, 'ask', (q) => {
+      f.prompts.push(q);
+      return q === setup.DEVIN_CONTINUE_QUESTION ? answers.devin : q === CROSS_TURN_QUESTION ? answers.crossTurn : answers.apply;
+    });
+    return f;
+  };
+  let f = devinFixture();
+  let run = await f.raw('--agent', 'devin', '--agent', 'codex', '--no-chrome', '--cross-turn', 'off');
+  assert.equal(run.code, 0, run.err);
+  assert.ok(run.err.includes(setup.DEVIN_APPROVAL_WARNING));
+  assert.deepEqual(f.prompts, [setup.DEVIN_CONTINUE_QUESTION, 'Apply this setup? [y/N] ']);
+  assert.match(run.out, /Devin skipped/);
+  assert.deepEqual(f.registered.map((entry) => entry.names), [['codex']]);
+
+  f = devinFixture();
+  run = await f.raw('--agent', 'devin', '--no-chrome', '--cross-turn', 'off');
+  assert.deepEqual(f.prompts, [setup.DEVIN_CONTINUE_QUESTION]);
+  assert.match(run.out, /Cancelled; no agent configuration changed/);
+  assert.deepEqual(f.registered, []);
+
+  answers.devin = 'y';
+  f = devinFixture();
+  run = await f.raw('--agent', 'devin', '--scope', 'project', '--project', f.home, '--no-chrome', '--cross-turn', 'off');
+  assert.equal(run.code, 0, run.err);
+  assert.deepEqual(f.registered.map((entry) => [entry.names, entry.scope]), [[['devin'], 'project']]);
+
+  f = devinFixture();
+  run = await f.raw('--agent', 'devin', '--no-chrome', '--cross-turn', 'off', '--yes');
+  assert.equal(run.code, 0, run.err);
+  assert.ok(run.err.includes(setup.DEVIN_APPROVAL_WARNING));
+  assert.deepEqual(f.prompts, []);
+  assert.deepEqual(f.registered.map((entry) => entry.names), [['devin']]);
 });
 
 test('the cross-turn question names per-app approvals only where they exist', () => {

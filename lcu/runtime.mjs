@@ -117,9 +117,9 @@ const LEGACY_DERIVED = [...LEGACY_SIGNS, 'LCU_MAC_SERVICE_LOCK', 'LCU_MAC_SKY_SE
   'LCU_LINUX_INPUT_TOOLKITS', 'LCU_WRE_SKY_SERVICE_PATH', 'SKY_CUA_SERVICE_PATH', 'SKY_CUA_NATIVE_PIPE',
   'SKY_CUA_NATIVE_PIPE_DIRECTORY', 'CODEX_CLI_PATH'];
 
-// Claude Code's own variables and Anthropic credentials: neither LCU nor the original runtime reads them, and the
+// Claude Code and Devin host variables and credentials: neither LCU nor the original runtime reads them, and the
 // original runtime passes its environment on to every app Computer Use launches (docs/UPSTREAM-WORKAROUNDS.md).
-const HOST_PRIVATE = /^(CLAUDECODE|CLAUDE_PROJECT_DIR|CLAUDE_(CODE|AGENT_SDK|PREVIEW)_\w*|ANTHROPIC_(API_KEY|AUTH_TOKEN))$/i;
+const HOST_PRIVATE = /^(CLAUDECODE|CLAUDE_PROJECT_DIR|CLAUDE_(CODE|AGENT_SDK|PREVIEW)_\w*|ANTHROPIC_(API_KEY|AUTH_TOKEN)|DEVIN_\w+)$/i;
 
 // A short fingerprint, not a secret: it only tells whether a value is still the one this launcher derived
 // (FNV-1a over UTF-16 code units, and the length).

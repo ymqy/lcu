@@ -1,7 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { spawn, spawnSync } from 'node:child_process';
-import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync } from 'node:fs';
+import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -17,14 +17,18 @@ import {
   runAntigravityHook,
   stopEventOf,
 } from '../antigravity.mjs';
+import { releaseTree } from './release-tree.mjs';
 
 // Antigravity setup refuses Windows for now: the relay and its hooks meet on a Unix socket.
 const unix = { skip: process.platform === 'win32' && 'Antigravity is not supported on Windows' };
 const relay = fileURLToPath(new URL('../antigravity.mjs', import.meta.url));
 const fixture = fileURLToPath(new URL('./mcp-fixture.mjs', import.meta.url));
 
-/** The relay as Antigravity runs it: a child of this process, which also runs the hooks. */
-async function withRelay(run, { elicitation, onElicit, extraEnv = {} } = {}) {
+/**
+ * The relay as Antigravity runs it: a child of this process, which also runs the hooks. `command` is the original
+ * server the relay starts.
+ */
+async function withRelay(run, { elicitation, onElicit, extraEnv = {}, command = [process.execPath, fixture] } = {}) {
   const directory = mkdtempSync(join(tmpdir(), 'lcu-antigravity-'));
   const control = join(directory, 'control');
   const log = join(directory, 'fixture.jsonl');
@@ -34,7 +38,7 @@ async function withRelay(run, { elicitation, onElicit, extraEnv = {} } = {}) {
     ...extraEnv,
   };
   const transport = new StdioClientTransport({
-    command: process.execPath, args: [relay, process.execPath, fixture], env, stderr: 'pipe',
+    command: process.execPath, args: [relay, ...command], env, stderr: 'pipe',
   });
   const capabilities = elicitation ? { elicitation } : {};
   const client = new Client({ name: 'antigravity-client', version: '1.0.0' }, { capabilities });
@@ -306,4 +310,69 @@ test('the hook always prints valid JSON `{}` and never fails without a relay, wi
   assert.equal(controlDirectory({ env: { HOME: '/home/a' } }), '/home/a/.local/state/lcu/antigravity');
   assert.equal(controlDirectory({ env: { HOME: '/home/a', XDG_STATE_HOME: '/s' } }), '/s/lcu/antigravity');
   assert.equal(controlDirectory({ env: { HOME: `/home/${'a'.repeat(60)}` }, temporary: '/tmp', uid: 501 }), '/tmp/lcu-antigravity-501');
+});
+
+// Synthetic sections shaped like @oai/cua-repl's task-completion files; no upstream text.
+const SECTION = 'Completion rule.\n\nEmit ::browser-complete{title="done"} before replying.';
+
+/** Diagnostic log records the relay wrote under `directory`. */
+const diagnosticRecords = directory => existsSync(directory) ? readdirSync(directory).flatMap(name =>
+  readFileSync(join(directory, name), 'utf8').split('\n').filter(Boolean).map(line => JSON.parse(line))) : [];
+const descriptionEvents = directory => diagnosticRecords(directory)
+  .filter(entry => entry.event.startsWith('tool_description'))
+  .map(({ event, tool, reason, before, after }) => ({ event, tool, reason, before, after }));
+
+test('Antigravity relay lists js without the selected app\'s exact task-completion section over MCP', unix, async () => {
+  const directory = mkdtempSync(join(tmpdir(), 'lcu-ag-strip-'));
+  const logs = join(directory, 'logs');
+  try {
+    const { launcher, instructions } = releaseTree(directory, { server: fixture, files: {
+      'task-completion.md': `${SECTION}\n`, 'task-completion-dot.md': 'Other ::browser-complete{title="dot"}\n',
+    } });
+    await withRelay(async ({ client }) => {
+      const { tools } = await client.listTools();
+      assert.deepEqual(tools.map(tool => tool.name), ['js', 'js_reset']);
+      assert.equal(tools[0].description, 'Original JS description.');
+      assert.equal('oneOf' in tools[0].inputSchema, false);
+      assert.equal(tools[1].description, 'Original reset description.');
+      // Stripped once, when the original server started; listing again reads nothing and logs nothing.
+      await client.listTools();
+      assert.deepEqual(descriptionEvents(logs), [{ event: 'tool_description_adapted', tool: 'js',
+        reason: 'browser_complete', before: Buffer.byteLength(`Original JS description.\n\n${SECTION}`),
+        after: Buffer.byteLength('Original JS description.') }]);
+      const written = readdirSync(logs).map(name => readFileSync(join(logs, name), 'utf8')).join('');
+      assert.equal(written.includes('Completion rule'), false);
+      assert.equal(written.includes('Original JS description'), false);
+    }, { command: [launcher], extraEnv: {
+      LCU_FIXTURE_TASK_COMPLETION: join(instructions, 'task-completion.md'), LCU_FIXTURE_JS_ONE_OF: '1',
+      LCU_DIAGNOSTIC_LOG: '1', LCU_LOG_DIR: logs,
+    } });
+  } finally {
+    rmSync(directory, { recursive: true, force: true });
+  }
+});
+
+test('Antigravity relay keeps the original js description when no exact section matches over MCP', unix, async () => {
+  const directory = mkdtempSync(join(tmpdir(), 'lcu-ag-keep-'));
+  try {
+    const served = join(directory, 'served.md');
+    writeFileSync(served, `${SECTION}\n`);
+    const { launcher } = releaseTree(directory, { server: fixture, files: {
+      'task-completion.md': `${SECTION.replace('before', 'after')}\n`,
+    } });
+    for (const [name, command, reason] of [
+      ['release', [launcher], 'task_completion_mismatch'],
+      ['other', [process.execPath, fixture], 'task_completion_unavailable'],
+    ]) {
+      const logs = join(directory, `logs-${name}`);
+      await withRelay(async ({ client }) => {
+        const { tools } = await client.listTools();
+        assert.equal(tools[0].description, `Original JS description.\n\n${SECTION}`);
+        assert.deepEqual(descriptionEvents(logs), [{ event: 'tool_description_unchanged', tool: 'js', reason,
+          before: undefined, after: undefined }]);
+      }, { command, extraEnv: { LCU_FIXTURE_TASK_COMPLETION: served, LCU_DIAGNOSTIC_LOG: '1', LCU_LOG_DIR: logs } });
+    }
+  } finally {
+    rmSync(directory, { recursive: true, force: true });
+  }
 });

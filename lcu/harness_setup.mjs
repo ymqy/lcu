@@ -1,13 +1,13 @@
-// Local harness packages for Oh My Pi, Hermes and DeepSeek Harness, whose host configuration remains with their native
-// installers, and the Junie and Antigravity registrations, which write their JSON config files directly.
+// Local harness packages for Oh My Pi, Hermes, DeepSeek Harness and Grok, whose host configuration remains with
+// their native installers, and the Junie, Antigravity and Devin registrations, which write their JSON/JSONC config files directly.
 import { createHash } from 'node:crypto';
 import { accessSync, constants, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { dirname, isAbsolute, join, relative, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { isDeepStrictEqual } from 'node:util';
 
-import { MODEL_TOOLS } from './approval.mjs';
 import { real, shellQuote } from './fsutil.mjs';
+import { parseJsonc, updateJsoncText } from './jsonc.mjs';
 import { applyChanges, change, checked, json, member, parseJson, readFile, regularPath, seams, spacedJson } from './setup.mjs';
 
 const MARKER = '.lcu-generated.json';
@@ -300,11 +300,12 @@ export function configureAntigravity(home, command, node, release, { scope = 'us
   const mcp = parseJson(mcpBefore);
   if (!isObject(mcp)) throw new Error(`Antigravity MCP configuration must be an object: ${mcpPath}`);
   const servers = member(mcp, 'mcpServers', {}, `Antigravity mcpServers must be an object: ${mcpPath}`);
+  // Omit `tools` (`eager: true`) so Antigravity registers `js` and `js_reset` as lazy tools.
+  // Eager MCP tools are silently disabled by Antigravity CLI when over its eager size limit or prompt budget.
   servers[ANTIGRAVITY_SERVER] = {
     command: String(node),
     args: [adapter, ...command],
     timeoutSeconds: ANTIGRAVITY_MCP_TIMEOUT_SECONDS,
-    tools: Object.fromEntries(MODEL_TOOLS.map((tool) => [tool, { eager: true }])),
   };
 
   const hooksBefore = readFile(hooksPath);
@@ -325,6 +326,116 @@ export function configureAntigravity(home, command, node, release, { scope = 'us
   const changes = [];
   if (mcpBefore === null || !isDeepStrictEqual(parseJson(mcpBefore), mcp)) changes.push(change(mcpPath, mcpBefore, json(mcp)));
   if (hooksBefore === null || !isDeepStrictEqual(parseJson(hooksBefore), hooks)) changes.push(change(hooksPath, hooksBefore, json(hooks)));
+  applyChanges(changes);
+  return { mcpPath, hooksPath };
+}
+
+export const DEVIN_SERVER = 'lcu';
+export const DEVIN_DESCRIPTION = 'LCU local computer use (original Codex runtime)';
+/** The Devin hook events the relay's `--hook` mode handles, with Devin's timeout for each, in seconds. */
+export const DEVIN_HOOKS = {
+  SessionStart: 10,
+  UserPromptSubmit: 30,
+  PreToolUse: 10,
+  PostCompaction: 10,
+  PostCompact: 10,
+  Stop: 45,
+  SessionEnd: 10,
+};
+export const DEVIN_TOOL_MATCHER = '^mcp__lcu__(js|js_reset)$';
+const DEVIN_HOOK = /(^|[\\/])adapters[\\/]devin\.mjs'? --hook$/;
+// Remote HTTP/SSE/OAuth fields on Devin's ServerConfig that conflict with a stdio server registration.
+const DEVIN_REMOTE_FIELDS = new Set([
+  'url', 'serverUrl', 'transport', 'type', 'headers', 'oauthClientId', 'oauthClientSecret',
+  'oauthScopes', 'oauthResource', 'urlOptions', 'tokenScope', 'oauthGrantType', 'installationId',
+]);
+
+/** Whether a Devin hook handler is one LCU wrote, from any release. */
+export const isDevinHook = (hook) => isObject(hook) && hook.type === 'command' &&
+  typeof hook.command === 'string' && DEVIN_HOOK.test(hook.command);
+
+/** Directory holding Devin configuration for `scope` (respecting absolute `XDG_CONFIG_HOME` in user scope). */
+export function devinConfigRoot(home, { scope = 'user', project = null, env = {} } = {}) {
+  if (scope === 'project') {
+    if (!project) throw new Error('Devin project scope requires a project directory.');
+    return join(project, '.devin');
+  }
+  const xdg = typeof env?.XDG_CONFIG_HOME === 'string' && isAbsolute(env.XDG_CONFIG_HOME) ? env.XDG_CONFIG_HOME : null;
+  return xdg ? join(xdg, 'devin') : join(home, '.config/devin');
+}
+
+/**
+ * Register the Devin relay as the `lcu` server of Devin's MCP configuration and its lifecycle hooks in Devin's
+ * hook configuration, replacing only LCU's own entries. User scope writes `$XDG_CONFIG_HOME/devin/mcp_config.json`
+ * (default `~/.config/devin/mcp_config.json`) and the `hooks` key of `config.json`. Project scope is machine-local
+ * because the registration contains absolute paths: `<project>/.devin/mcp_config.local.json` and the `hooks` key
+ * of `<project>/.devin/config.local.json`. Devin configuration is JSON-with-comments; edits preserve unrelated
+ * values and comments outside edited values, although comments inside an array whose membership is rewritten can be lost.
+ */
+export function configureDevin(home, command, node, release, { scope = 'user', project = null, env = {} } = {}) {
+  if (process.platform === 'win32') throw new Error('Devin is not supported on Windows yet.');
+  const adapter = join(release, 'adapters/devin.mjs');
+  if (!existsSync(adapter)) throw new Error(`LCU Devin relay missing: ${adapter}`);
+  const projectScope = scope === 'project';
+  const root = devinConfigRoot(home, { scope, project, env });
+  const mcpPath = join(root, projectScope ? 'mcp_config.local.json' : 'mcp_config.json');
+  const hooksPath = join(root, projectScope ? 'config.local.json' : 'config.json');
+
+  const mcpBefore = readFile(mcpPath);
+  const mcpOriginal = parseJsonc(mcpBefore);
+  if (!isObject(mcpOriginal)) throw new Error(`Devin MCP configuration must be an object: ${mcpPath}`);
+  const mcp = structuredClone(mcpOriginal);
+  const servers = member(mcp, 'mcpServers', {}, `Devin mcpServers must be an object: ${mcpPath}`);
+  const existing = Object.hasOwn(servers, DEVIN_SERVER) ? servers[DEVIN_SERVER] : undefined;
+  if (existing !== undefined && !isObject(existing)) throw new Error(`Devin MCP server ${DEVIN_SERVER} must be an object: ${mcpPath}`);
+  if (existing?.disabled === true) {
+    throw new Error(`Devin MCP server ${DEVIN_SERVER} is disabled in ${mcpPath}; enable it with \`devin mcp enable ${DEVIN_SERVER}\` or remove the disabled flag, then rerun setup.`);
+  }
+  if (Object.hasOwn(existing ?? {}, 'disabledTools')) {
+    if (!Array.isArray(existing.disabledTools) || existing.disabledTools.some((tool) => typeof tool !== 'string')) {
+      throw new Error(`Devin disabledTools for ${DEVIN_SERVER} must be a string array: ${mcpPath}`);
+    }
+    const hidden = existing.disabledTools.filter((tool) => ['js', 'js_reset'].includes(tool));
+    if (hidden.length) {
+      throw new Error(`Devin MCP server ${DEVIN_SERVER} hides required LCU tools (${hidden.join(', ')}) in ${mcpPath}; remove those disabledTools entries, then rerun setup.`);
+    }
+  }
+  const server = {};
+  for (const [key, value] of Object.entries(existing ?? {})) {
+    if (!DEVIN_REMOTE_FIELDS.has(key)) server[key] = value;
+  }
+  server.command = String(node);
+  server.args = [adapter, ...command];
+  if (typeof server.description !== 'string' || !server.description.trim()) {
+    server.description = DEVIN_DESCRIPTION;
+  }
+  servers[DEVIN_SERVER] = server;
+
+  const hooksBefore = readFile(hooksPath);
+  const hooksOriginal = parseJsonc(hooksBefore);
+  if (!isObject(hooksOriginal)) throw new Error(`Devin configuration must be an object: ${hooksPath}`);
+  const document = structuredClone(hooksOriginal);
+  const hooks = member(document, 'hooks', {}, `Devin hooks must be an object: ${hooksPath}`);
+  const hookCommand = `${shellQuote(String(node))} ${shellQuote(adapter)} --hook`;
+  for (const [event, timeout] of Object.entries(DEVIN_HOOKS)) {
+    const groups = member(hooks, event, [], `Devin ${event} hooks must be an array of objects: ${hooksPath}`);
+    if (!groups.every((group) => isObject(group) && Array.isArray(group.hooks) && group.hooks.every(isObject))) {
+      throw new Error(`Devin ${event} hooks must be an array of objects with a hooks array: ${hooksPath}`);
+    }
+    const kept = groups.map((group) => ({ ...group, hooks: group.hooks.filter((hook) => !isDevinHook(hook)) }))
+      .filter((group, index) => group.hooks.length || !groups[index].hooks.length);
+    const handler = { type: 'command', command: hookCommand, timeout };
+    kept.push(event === 'PreToolUse' ? { matcher: DEVIN_TOOL_MATCHER, hooks: [handler] } : { hooks: [handler] });
+    hooks[event] = kept;
+  }
+
+  const changes = [];
+  if (hooksBefore === null || !isDeepStrictEqual(hooksOriginal, document)) {
+    changes.push(change(hooksPath, hooksBefore, updateJsoncText(hooksBefore, document)));
+  }
+  if (mcpBefore === null || !isDeepStrictEqual(mcpOriginal, mcp)) {
+    changes.push(change(mcpPath, mcpBefore, updateJsoncText(mcpBefore, mcp)));
+  }
   applyChanges(changes);
   return { mcpPath, hooksPath };
 }

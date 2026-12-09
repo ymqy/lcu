@@ -13,6 +13,8 @@ import { dirname, join } from 'node:path';
 import { selectedCodexHome } from './codex_hooks.mjs';
 import { applyChanges, atomicWrite, change, checked, json, member, parseJson, readFile, seams, setupStatePath, spacedJson } from './setup.mjs';
 import { parse as parseToml } from './toml.mjs';
+import { devinConfigRoot } from './harness_setup.mjs';
+import { parseJsonc, updateJsoncText } from './jsonc.mjs';
 
 const MODES = ['ask', 'auto'];
 // The tools the model sees. Approval entries name exactly these, never the whole server, so a tool LCU adds
@@ -27,6 +29,7 @@ const LEGACY_CLAUDE_RULE = 'mcp__lcu';
 // rule (`lcu:js` would also match `lcu:js_reset` and any later `js…` tool); a `pattern` without wildcards matches
 // exactly one tool.
 export const JUNIE_PATTERNS = MODEL_TOOLS.map((tool) => `lcu:${tool}`);
+export const DEVIN_RULES = MODEL_TOOLS.map((tool) => `mcp__lcu__${tool}`);
 // Antigravity CLI: exact `permissions.allow` rules in ~/.gemini/antigravity-cli/settings.json.
 export const ANTIGRAVITY_RULES = MODEL_TOOLS.map((tool) => `mcp(lcu/${tool})`);
 // Codex: per-tool `approval_mode` under `[mcp_servers.lcu.tools.<tool>]`. Earlier versions wrote the
@@ -279,6 +282,75 @@ function applyAntigravity(mode, home, scope) {
   return `${outcome} ${shown} in permissions.allow (${path})${note}`;
 }
 
+/** Devin settings path for `scope` (project scope uses machine-local `config.local.json`). */
+export const devinSettingsPath = (home, scope, project, env = {}) => join(
+  devinConfigRoot(home, { scope, project, env }),
+  scope === 'project' ? 'config.local.json' : 'config.json',
+);
+
+function applyDevin(mode, home, scope, project, env = {}) {
+  const path = devinSettingsPath(home, scope, project, env);
+  const key = `devin|${path}`;
+  const record = loadRecord(home);
+  const before = readFile(path);
+  if (before === null && mode !== 'auto') {
+    commit(home, key, null);
+    return 'unchanged (no settings file)';
+  }
+  const settings = parseJsonc(before);
+  if (!isObject(settings)) throw new Error(`Devin settings must be an object: ${path}`);
+  const permissions = member(settings, 'permissions', {}, `Devin permissions must be an object: ${path}`);
+  const allow = Object.hasOwn(permissions, 'allow') ? permissions.allow : [];
+  if (!Array.isArray(allow) || allow.some((rule) => typeof rule !== 'string')) {
+    throw new Error(`Devin allow rules must be a string array: ${path}`);
+  }
+  const added = new Set(key in record ? (record[key].added ?? []).filter((rule) => allow.includes(rule)) : []);
+  let rules = [...allow];
+  let note = '';
+  let outcome;
+  let removed = [];
+  if (mode === 'auto') {
+    for (const rule of DEVIN_RULES) {
+      if (!rules.includes(rule)) {
+        rules.push(rule);
+        added.add(rule);
+      }
+    }
+    outcome = rules.some((rule) => !allow.includes(rule)) ? 'added' : 'unchanged';
+  } else {
+    removed = allow.filter((rule) => added.has(rule));
+    rules = allow.filter((rule) => !added.has(rule));
+    outcome = removed.length ? 'removed' : 'unchanged';
+    const kept = rules.filter((rule) => DEVIN_RULES.includes(rule));
+    if (kept.length) note = `; kept your own ${kept.map((rule) => `\`${rule}\``).join(', ')}, which LCU did not add`;
+  }
+  const priorEntry = key in record ? record[key] : null;
+  const changed = rules.length !== allow.length || rules.some((rule, index) => rule !== allow[index]);
+  if (changed) {
+    if (rules.length) permissions.allow = rules;
+    else {
+      delete permissions.allow;
+      if (!Object.keys(permissions).length) delete settings.permissions;
+    }
+  }
+  if (mode === 'auto') {
+    const existed = typeof priorEntry?.existed === 'boolean' ? priorEntry.existed : before !== null;
+    commit(home, key, added.size ? { added: [...added].sort(), existed } : null);
+  }
+  try {
+    if (changed) {
+      const removeCreatedFile = mode !== 'auto' && !Object.keys(settings).length && priorEntry?.existed === false;
+      applyChanges([change(path, before, removeCreatedFile ? null : updateJsoncText(before, settings))]);
+    }
+  } catch (error) {
+    if (mode === 'auto') commit(home, key, priorEntry);
+    throw error;
+  }
+  if (mode !== 'auto') commit(home, key, null);
+  const shown = (mode !== 'auto' && removed.length ? removed : DEVIN_RULES).map((rule) => `\`${rule}\``).join(', ');
+  return `${outcome} ${shown} in permissions.allow (${path})${note}`;
+}
+
 function applyJunie(mode, home) {
   const path = junieAllowlistPath(home);
   const key = `junie|${path}`;
@@ -384,6 +456,7 @@ export function apply(mode, name, home, { scope, project, env, plan = null }) {
   if (name === 'omp') return applyOmp(mode, home, env);
   if (name === 'junie') return applyJunie(mode, home);
   if (name === 'antigravity') return applyAntigravity(mode, home, scope);
+  if (name === 'devin') return applyDevin(mode, home, scope, project, env);
   if (name === 'codex') {
     plan ??= codexPlan(mode, home, { scope, project, env });
     if (plan.record !== KEEP) commit(home, plan.key, plan.record);
