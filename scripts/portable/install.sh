@@ -23,6 +23,8 @@ OFFLINE=0
 INSTALL_DEPS=0
 FORCE_PRIVACY=0
 SKIP_PRIVACY=0
+RUNTIME_ONLY=0
+SKIP_APP=0
 NO_BIN_LINK=0
 APP_ARCHIVE=""
 LCU_ARCHIVE_PATH=""
@@ -39,9 +41,11 @@ usage() {
 把官方 ChatGPT 运行包藏入 ~/.local/share/lcu-vendor.noindex（不污染应用列表/启动台），并完成 LCU 安装。
 
 选项:
-  --agent <名称>       顺带注册到指定 AI 客户端（可重复传，如 claude-code / codex / antigravity / devin / pi；不传则仅装运行时）
+  --agent <名称>       指定要配置的 AI 客户端（可重复传，如 claude-code / codex / antigravity / devin / pi / junie / grok / omp / hermes / dsh；默认不传时自动检测本机已安装客户端并全部配置）
+  --runtime-only       仅安装/更新 LCU 运行时，跳过自动检测和配置 AI 客户端
   --app-archive <路径> 指定本地已下载的 ChatGPT 安装包（macOS .zip/.dmg 或 Linux .deb）
   --lcu-archive <路径> 指定本地已下载的 lcu-<ver>-<target>.tar.gz 发行包
+  --skip-app           本地已有隐藏 ChatGPT 运行时时跳过检测与下载（快速更新 LCU）
   --chrome             启用外部 Chrome 浏览器控制支持
   --audio              启用系统音频内录支持
   --approval <ask|auto> 工具调用审批策略（默认保持客户端原设置）
@@ -124,6 +128,14 @@ while [ $# -gt 0 ]; do
       SKIP_PRIVACY=1
       shift
       ;;
+    --runtime-only)
+      RUNTIME_ONLY=1
+      shift
+      ;;
+    --skip-app)
+      SKIP_APP=1
+      shift
+      ;;
     --no-bin-link)
       NO_BIN_LINK=1
       shift
@@ -137,6 +149,10 @@ while [ $# -gt 0 ]; do
       ;;
   esac
 done
+
+if [ "$RUNTIME_ONLY" -eq 1 ] && [ "${#AGENTS[@]}" -gt 0 ]; then
+  die "--runtime-only 不能与 --agent 同时使用"
+fi
 
 if [ "$(id -u)" -eq 0 ]; then
   die "请直接使用日常桌面普通用户运行此脚本，不要加 sudo（Linux 缺系统依赖时传 --install-deps 会按需提权）。"
@@ -319,8 +335,24 @@ install_mac_app() {
   rm -rf "$APP_PATH.staging"
 }
 
+http_stamp() {
+  tr -d '\r' | awk -F': *' '
+    /^HTTP\/[0-9]/ { etag = ""; lm = ""; cl = ""; next }
+    { key = tolower($1); sub(/^[^:]*:[[:space:]]*/, "", $0) }
+    key == "etag" { etag = $0 }
+    key == "last-modified" { lm = $0 }
+    key == "content-length" { cl = $0 }
+    END {
+      if (etag != "") print etag
+      else if (lm != "" || cl != "") print lm "|" cl
+    }
+  '
+}
+
 install_linux_app() {
   local deb_src="$APP_ARCHIVE"
+  local downloaded_stamp=""
+  local stamp_file="$VENDOR_ROOT/.linux-deb-stamp-${DEB_ARCH}"
   if [ -z "$deb_src" ] && [ -d "$PAYLOAD_DIR" ]; then
     deb_src="$(find "$PAYLOAD_DIR" -maxdepth 1 -name "chatgpt*_${DEB_ARCH}.deb" | head -n 1 || true)"
   fi
@@ -329,9 +361,19 @@ install_linux_app() {
     [ "$OFFLINE" -eq 0 ] || die "离线模式下未找到 $PAYLOAD_DIR/chatgpt*_${DEB_ARCH}.deb"
     [ -n "${CHATGPT_LINUX_DEB_BASE:-}" ] || die "请先配置 env.conf 中的 CHATGPT_LINUX_DEB_BASE 或通过 --app-archive 传入 .deb 包"
     local deb_url="${CHATGPT_LINUX_DEB_BASE%/}/chatgpt_${DEB_ARCH}.deb"
+    if [ -d "$APP_PATH" ] && [ -f "$stamp_file" ]; then
+      local local_stamp remote_stamp
+      remote_stamp="$(curl -fsSI -L --retry 3 "$deb_url" 2>/dev/null | http_stamp || true)"
+      local_stamp="$(cat "$stamp_file" 2>/dev/null || true)"
+      if [ -n "$remote_stamp" ] && [ "$remote_stamp" = "$local_stamp" ]; then
+        info "本地 Linux ChatGPT 运行时已是最新版，跳过下载。"
+        return 0
+      fi
+    fi
     info "正在下载官方 Linux (${DEB_ARCH}) 安装包: ${deb_url##*/} ..."
     deb_src="$WORK_TMP/chatgpt_${DEB_ARCH}.deb"
-    curl -fL --retry 3 --progress-bar -o "$deb_src" "$deb_url"
+    curl -fL --retry 3 --progress-bar -D "$WORK_TMP/deb.headers" -o "$deb_src" "$deb_url"
+    downloaded_stamp="$(http_stamp < "$WORK_TMP/deb.headers" || true)"
   fi
 
   info "正在纯静态解包 .deb 到隐藏目录（不写系统菜单图标、不加 apt 源、不跑 postinst）..."
@@ -351,8 +393,25 @@ install_linux_app() {
 
   [ -d "$extract_dir/usr/lib/chatgpt" ] || die ".deb 包结构异常：未找到 usr/lib/chatgpt"
   chmod -R go-w "$extract_dir/usr/lib/chatgpt"
-  rm -rf "$APP_PATH"
-  mv "$extract_dir/usr/lib/chatgpt" "$APP_PATH"
+  if [ -d "$APP_PATH" ]; then
+    pkill -TERM -f "$VENDOR_ROOT" 2>/dev/null || true
+    sleep 0.5
+  fi
+  rm -rf "$APP_PATH.old"
+  if [ -d "$APP_PATH" ]; then
+    mv "$APP_PATH" "$APP_PATH.old"
+  fi
+  if mv "$extract_dir/usr/lib/chatgpt" "$APP_PATH"; then
+    rm -rf "$APP_PATH.old"
+  else
+    [ -d "$APP_PATH.old" ] && mv "$APP_PATH.old" "$APP_PATH" || true
+    die "替换 $APP_PATH 失败，已恢复旧版本。"
+  fi
+  if [ -n "$downloaded_stamp" ]; then
+    printf '%s\n' "$downloaded_stamp" > "$stamp_file"
+  else
+    rm -f "$stamp_file"
+  fi
 }
 
 WAS_INSTALLED=0
@@ -360,7 +419,13 @@ if [ -d "$APP_PATH" ]; then
   WAS_INSTALLED=1
 fi
 
-if [ "$OS_NAME" = "Darwin" ]; then
+if [ "$SKIP_APP" -eq 1 ]; then
+  if [ -d "$APP_PATH" ]; then
+    info "已跳过 ChatGPT 运行时更新（--skip-app），复用本地路径: $APP_PATH"
+  else
+    die "指定了 --skip-app，但未找到本地运行时目录: $APP_PATH"
+  fi
+elif [ "$OS_NAME" = "Darwin" ]; then
   install_mac_app
 else
   install_linux_app
@@ -416,23 +481,13 @@ tar -xzf "$LCU_TAR" -C "$WORK_TMP/lcu-src"
 LCU_EXTRACTED="$(find "$WORK_TMP/lcu-src" -mindepth 1 -maxdepth 1 -type d | head -n 1)"
 [ -x "$LCU_EXTRACTED/scripts/install.sh" ] || die "LCU 发行包解压异常"
 
-# 4. 执行 LCU 安装（指向 .noindex 隐藏目录，保留默认排查日志）
-INSTALL_ARGS=(--prefix "$LCU_PREFIX" --existing-app "$APP_PATH" --yes)
+# 4. 安装 LCU 运行时本体（指向 .noindex 隐藏目录）
+INSTALL_ARGS=(--prefix "$LCU_PREFIX" --existing-app "$APP_PATH" --yes --runtime-only)
 if [ "$OS_NAME" = "Linux" ]; then
   INSTALL_ARGS+=(--skip-system)
 fi
 if [ "$OFFLINE" -eq 1 ]; then
   INSTALL_ARGS+=(--offline)
-fi
-if [ "${#AGENTS[@]}" -eq 0 ]; then
-  INSTALL_ARGS+=(--runtime-only)
-else
-  for ag in "${AGENTS[@]}"; do
-    INSTALL_ARGS+=(--agent "$ag")
-  done
-  [ -n "$CHROME_FLAG" ] && INSTALL_ARGS+=("$CHROME_FLAG")
-  [ -n "$AUDIO_FLAG" ] && INSTALL_ARGS+=("$AUDIO_FLAG")
-  [ -n "$APPROVAL_MODE" ] && INSTALL_ARGS+=(--approval "$APPROVAL_MODE")
 fi
 
 info "正在安装 LCU 到 ${LCU_PREFIX}..."
@@ -441,6 +496,54 @@ info "正在安装 LCU 到 ${LCU_PREFIX}..."
 if [ "$NO_BIN_LINK" -eq 0 ]; then
   mkdir -p "$BIN_DIR"
   ln -sfn "$LCU_PREFIX/current/bin/lcu" "$BIN_DIR/lcu"
+fi
+
+PRUNE_OUT="$("$LCU_PREFIX/current/bin/lcu" prune --yes 2>/dev/null || true)"
+if printf '%s\n' "$PRUNE_OUT" | grep -q '^Removed '; then
+  info "已自动清理过期 LCU 旧版本目录："
+  printf '%s\n' "$PRUNE_OUT" | grep -E '^(Removed|Total:)' || true
+fi
+
+detect_local_agents() {
+  local node_bin
+  node_bin="$(tr -d '\r\n' < "$LCU_PREFIX/current/node-path" 2>/dev/null || true)"
+  [ -x "$node_bin" ] || return 1
+  "$node_bin" --input-type=module - "$LCU_PREFIX/current/lcu/setup.mjs" <<'NODE'
+import { homedir } from 'node:os';
+import { pathToFileURL } from 'node:url';
+
+const { detect } = await import(pathToFileURL(process.argv[2]).href);
+const found = detect(homedir(), process.env);
+if (found.length) process.stdout.write(found.join(',') + '\n');
+NODE
+}
+
+# 5. 配置 AI 客户端（默认自动检测本机已安装客户端并全部配置）
+if [ "$RUNTIME_ONLY" -eq 1 ]; then
+  info "已跳过 AI 客户端配置（--runtime-only）。"
+elif [ "${#AGENTS[@]}" -gt 0 ]; then
+  SETUP_ARGS=(--prefix "$LCU_PREFIX" --yes)
+  for ag in "${AGENTS[@]}"; do
+    SETUP_ARGS+=(--agent "$ag")
+  done
+  [ -n "$CHROME_FLAG" ] && SETUP_ARGS+=("$CHROME_FLAG")
+  [ -n "$AUDIO_FLAG" ] && SETUP_ARGS+=("$AUDIO_FLAG")
+  [ -n "$APPROVAL_MODE" ] && SETUP_ARGS+=(--approval "$APPROVAL_MODE")
+  "$LCU_PREFIX/current/bin/lcu" setup "${SETUP_ARGS[@]}"
+else
+  DETECTED_AGENTS="$(detect_local_agents || true)"
+  if [ -n "$DETECTED_AGENTS" ]; then
+    info "检测到本地已安装的 AI 客户端 (${DETECTED_AGENTS})，正在自动配置..."
+    SETUP_ARGS=(--prefix "$LCU_PREFIX" --agent auto --allow-missing --yes)
+    [ -n "$CHROME_FLAG" ] && SETUP_ARGS+=("$CHROME_FLAG")
+    [ -n "$AUDIO_FLAG" ] && SETUP_ARGS+=("$AUDIO_FLAG")
+    [ -n "$APPROVAL_MODE" ] && SETUP_ARGS+=(--approval "$APPROVAL_MODE")
+    if ! "$LCU_PREFIX/current/bin/lcu" setup "${SETUP_ARGS[@]}"; then
+      printf '⚠️  部分客户端自动注册未完全成功，请查看上方提示；运行时安装与后续检查将继续。\n'
+    fi
+  else
+    info "未检测到已安装的 AI 客户端，已完成运行时安装（后续安装客户端后重跑本脚本或运行 lcu setup 即可自动注册）。"
+  fi
 fi
 
 printf '\n✅ 安装完成！\n'

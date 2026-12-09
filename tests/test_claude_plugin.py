@@ -20,7 +20,7 @@ PLUGIN = ROOT / 'adapters/claude-plugin'
 SCRIPT = PLUGIN / 'scripts/ensure-lcu.sh'
 VERSION = '9.9.9'
 ARCHIVE = f'lcu-{VERSION}-darwin-arm64.tar.gz'
-LATEST = f'https://github.com/amontlabs/lcu/releases/tag/v{VERSION}'
+LATEST = f'https://github.com/ymqy/lcu/releases/tag/v{VERSION}'
 
 CURL = r'''#!/bin/sh
 printf '%s\n' "$*" >> "$FAKE_RECORD/curl.calls"
@@ -151,7 +151,7 @@ class ClaudePluginHookTests(unittest.TestCase):
         self.assertEqual(list(self.scratch.iterdir()), [])
         calls = self.recorded('curl.calls')
         self.assertEqual(len(calls), 3)
-        self.assertTrue(calls[0].endswith('https://github.com/amontlabs/lcu/releases/latest'))
+        self.assertTrue(calls[0].endswith('https://github.com/ymqy/lcu/releases/latest'))
         self.assertTrue(calls[1].endswith(f'/releases/download/v{VERSION}/{ARCHIVE}'))
         self.assertTrue(all("--proto =https" in call for call in calls))
 
@@ -205,7 +205,7 @@ class ClaudePluginHookTests(unittest.TestCase):
 
     def test_an_unexpected_latest_release_answer_downloads_nothing(self):
         for latest in ('https://example.com/releases/tag/v1.0.0', f'{LATEST}/../../x',
-                       'https://github.com/amontlabs/lcu/releases/tag/v1.0.0;id'):
+                       'https://github.com/ymqy/lcu/releases/tag/v1.0.0;id'):
             with self.subTest(latest=latest):
                 self.assertIn('unexpected answer', self.run_hook(FAKE_LATEST=latest))
         self.assertEqual(len(self.recorded('curl.calls')), 3)

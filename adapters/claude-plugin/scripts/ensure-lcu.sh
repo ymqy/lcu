@@ -12,7 +12,7 @@
 # check that Claude Code's configuration still has the `lcu` server.
 set -eu
 
-REPO=https://github.com/amontlabs/lcu
+REPO=https://github.com/ymqy/lcu
 GUIDE=$REPO/blob/main/docs/INSTALLATION.md
 
 # A path given as `~` or `~/...` (quoted, so the shell did not expand it), as the installer accepts.
