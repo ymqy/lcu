@@ -3,13 +3,17 @@
 # 自动识别系统与架构，将官方 ChatGPT 运行时藏入 ~/.local/share/lcu-vendor.noindex，零污染安装 LCU。
 set -euo pipefail
 
-SCRIPT_DIR="$(cd -P -- "$(dirname -- "${BASH_SOURCE[0]:-$0}")" 2>/dev/null && pwd -P || pwd -P)"
 VENDOR_ROOT="${LCU_VENDOR_DIR:-$HOME/.local/share/lcu-vendor.noindex}"
 LCU_PREFIX="${LCU_PREFIX:-$HOME/.local/share/lcu}"
 BIN_DIR="${LCU_BIN_DIR:-$HOME/.local/bin}"
 
-# 支持通过同目录 env.conf 或环境变量提供在线下载源，并提供内置默认值以支持 curl | bash 单独运行
-[ -f "$SCRIPT_DIR/env.conf" ] && . "$SCRIPT_DIR/env.conf"
+# 仅在本地脚本文件运行时加载同目录 env.conf，避免 curl | bash 误加载当前工作目录文件
+if [ -n "${BASH_SOURCE[0]:-}" ]; then
+  SCRIPT_DIR="$(cd -P -- "$(dirname -- "${BASH_SOURCE[0]}")" 2>/dev/null && pwd -P || pwd -P)"
+  [ -f "$SCRIPT_DIR/env.conf" ] && . "$SCRIPT_DIR/env.conf"
+else
+  SCRIPT_DIR="$PWD"
+fi
 LCU_REPO_URL="${LCU_REPO_URL:-https://github.com/ymqy/lcu}"
 CHATGPT_APPCAST_URL="${CHATGPT_APPCAST_URL:-https://persistent.oaistatic.com/codex-app-prod/appcast.xml}"
 CHATGPT_DMG_URL="${CHATGPT_DMG_URL:-https://persistent.oaistatic.com/codex-app-prod/ChatGPT.dmg}"
@@ -17,7 +21,8 @@ CHATGPT_LINUX_DEB_BASE="${CHATGPT_LINUX_DEB_BASE:-https://persistent.oaistatic.c
 
 OFFLINE=0
 INSTALL_DEPS=0
-OPEN_PRIVACY=0
+FORCE_PRIVACY=0
+SKIP_PRIVACY=0
 NO_BIN_LINK=0
 APP_ARCHIVE=""
 LCU_ARCHIVE_PATH=""
@@ -34,7 +39,7 @@ usage() {
 把官方 ChatGPT 运行包藏入 ~/.local/share/lcu-vendor.noindex（不污染应用列表/启动台），并完成 LCU 安装。
 
 选项:
-  --agent <名称>       顺带注册到指定 AI 客户端（可重复传，如 claude-code / codex / antigravity / pi；不传则仅装运行时）
+  --agent <名称>       顺带注册到指定 AI 客户端（可重复传，如 claude-code / codex / antigravity / devin / pi；不传则仅装运行时）
   --app-archive <路径> 指定本地已下载的 ChatGPT 安装包（macOS .zip/.dmg 或 Linux .deb）
   --lcu-archive <路径> 指定本地已下载的 lcu-<ver>-<target>.tar.gz 发行包
   --chrome             启用外部 Chrome 浏览器控制支持
@@ -42,7 +47,7 @@ usage() {
   --approval <ask|auto> 工具调用审批策略（默认保持客户端原设置）
   --offline            纯离线安装（读取同目录 payload/<target>/ 下的预置安装包，不联网）
   --install-deps       [仅 Linux] 若检测到缺少 X11/AT-SPI/bubblewrap 依赖库，自动调用 sudo apt-get 补齐
-  --open-privacy       [仅 macOS] 安装完成后自动打开「辅助功能」「屏幕录制」设置页与隐藏目录方便拖入授权
+  --skip-privacy       [仅 macOS] 跳过自动权限检测与系统设置引导（适用于无人值守场景）
   --no-bin-link        不在 ~/.local/bin/lcu 生成快捷启动命令
   -h, --help           查看帮助
 EOF
@@ -112,7 +117,11 @@ while [ $# -gt 0 ]; do
       shift
       ;;
     --open-privacy)
-      OPEN_PRIVACY=1
+      FORCE_PRIVACY=1
+      shift
+      ;;
+    --skip-privacy)
+      SKIP_PRIVACY=1
       shift
       ;;
     --no-bin-link)
@@ -178,7 +187,8 @@ LINUX_SYSTEM_PKGS=(
   libc6 libcairo2 libcups2t64 libdbus-1-3 libdrm2 libexpat1
   libgbm1 libgcc-s1 libgdk-pixbuf-2.0-0 libgl1 libglib2.0-bin
   libglib2.0-0t64 libgtk-3-0t64 libnotify4 libnspr4 libnss3
-  libpango-1.0-0 libssl3t64 libstdc++6 libudev1 libusb-1.0-0
+  libpango-1.0-0 libssl3t64 libstdc++6 libtss2-esys-3.0.2-0t64
+  libtss2-mu-4.0.1-0t64 libtss2-tcti-device0t64 libudev1 libusb-1.0-0
   libx11-6 libx11-xcb1 libxcb-dri3-0 libxcb1 libxcomposite1
   libxdamage1 libxext6 libxfixes3 libxi6 libxkbcommon0 libxrandr2
   libxtst6 mesa-vulkan-drivers pulseaudio pulseaudio-utils
@@ -252,7 +262,8 @@ install_mac_app() {
     if [ -n "$zip_url" ] && [ -d "$VENDOR_ROOT/ChatGPT.app" ]; then
       local local_ver remote_ver
       local_ver="$(defaults read "$VENDOR_ROOT/ChatGPT.app/Contents/Info.plist" CFBundleShortVersionString 2>/dev/null || defaults read "$VENDOR_ROOT/ChatGPT.app/Contents/Info.plist" CFBundleVersion 2>/dev/null || true)"
-      remote_ver="$(printf '%s' "$zip_url" | grep -Eo '[0-9]+\.[0-9]+\.[0-9]+' | head -n 1 || true)"
+      remote_ver="${zip_url##*ChatGPT-darwin-arm64-}"
+      remote_ver="${remote_ver%.zip}"
       if [ -n "$local_ver" ] && [ "$local_ver" = "$remote_ver" ]; then
         info "本地 ChatGPT.app ($local_ver) 已是最新版，跳过下载。"
         return 0
@@ -291,8 +302,20 @@ install_mac_app() {
 
   info "正在验证 OpenAI 官方签名完整性..."
   /usr/bin/codesign --verify --deep --strict "$APP_PATH.staging/ChatGPT.app"
-  rm -rf "$APP_PATH"
-  mv "$APP_PATH.staging/ChatGPT.app" "$APP_PATH"
+  if [ -d "$APP_PATH" ]; then
+    pkill -TERM -f "$VENDOR_ROOT" 2>/dev/null || true
+    sleep 0.5
+  fi
+  rm -rf "$APP_PATH.old"
+  if [ -d "$APP_PATH" ]; then
+    mv "$APP_PATH" "$APP_PATH.old"
+  fi
+  if mv "$APP_PATH.staging/ChatGPT.app" "$APP_PATH"; then
+    rm -rf "$APP_PATH.old"
+  else
+    [ -d "$APP_PATH.old" ] && mv "$APP_PATH.old" "$APP_PATH" || true
+    die "替换 $APP_PATH 失败，已恢复旧版本。"
+  fi
   rm -rf "$APP_PATH.staging"
 }
 
@@ -332,6 +355,11 @@ install_linux_app() {
   mv "$extract_dir/usr/lib/chatgpt" "$APP_PATH"
 }
 
+WAS_INSTALLED=0
+if [ -d "$APP_PATH" ]; then
+  WAS_INSTALLED=1
+fi
+
 if [ "$OS_NAME" = "Darwin" ]; then
   install_mac_app
 else
@@ -350,9 +378,12 @@ if [ -z "$LCU_TAR" ]; then
   [ "$OFFLINE" -eq 0 ] || die "离线模式下未找到 $PAYLOAD_DIR/lcu-*-${TARGET}.tar.gz"
   [ -n "${LCU_REPO_URL:-}" ] || die "请配置 env.conf 中的 LCU_REPO_URL 或通过 --lcu-archive 传入发行包"
   info "正在查询 LCU 最新发行版本..."
-  LCU_REDIRECT="$(curl -fsSI -o /dev/null -w '%{redirect_url}' "${LCU_REPO_URL%/}/releases/latest")"
+  LCU_REDIRECT="$(curl -fsSI --retry 3 -o /dev/null -w '%{redirect_url}' "${LCU_REPO_URL%/}/releases/latest")"
   LCU_TAG="${LCU_REDIRECT##*/}"
-  [ -n "$LCU_TAG" ] || die "无法解析 LCU 最新版本号"
+  case "$LCU_TAG" in
+    v[0-9]*) ;;
+    *) die "无法解析 LCU 最新版本号（重定向结果: ${LCU_REDIRECT:-空}）" ;;
+  esac
   LCU_ARCHIVE="lcu-${LCU_TAG#v}-${TARGET}.tar.gz"
   LCU_BASE_URL="${LCU_REPO_URL%/}/releases/download/${LCU_TAG}"
   info "正在下载 ${LCU_ARCHIVE} 并校验 SHA-256..."
@@ -415,11 +446,157 @@ fi
 printf '\n✅ 安装完成！\n'
 printf '   • 隐藏运行时路径: %s\n' "$APP_PATH"
 printf '   • LCU 命令入口:   %s\n' "$LCU_PREFIX/current/bin/lcu"
-[ "$NO_BIN_LINK" -eq 0 ] && printf '   • 终端快捷软链:   %s\n' "$BIN_DIR/lcu"
+if [ "$NO_BIN_LINK" -eq 0 ]; then
+  printf '   • 终端快捷软链:   %s\n' "$BIN_DIR/lcu"
+  case ":${PATH:-}:" in
+    *":$BIN_DIR:"*) ;;
+    *) printf '   ⚠️  提示: %s 暂未加入 PATH，可在 ~/.zshrc 或 ~/.bashrc 中添加: export PATH="%s:$PATH"\n' "$BIN_DIR" "$BIN_DIR" ;;
+  esac
+fi
+
+probe_mac_permissions() {
+  local lcu_bin="$LCU_PREFIX/current/bin/lcu"
+  local app_node="$APP_PATH/Contents/Resources/cua_node/bin/node"
+  [ -x "$lcu_bin" ] && [ -x "$app_node" ] || return 1
+  "$app_node" - "$lcu_bin" <<'NODE'
+const { spawn } = require('node:child_process');
+const { createInterface } = require('node:readline');
+
+const lcuBin = process.argv[2];
+const child = spawn(lcuBin, ['mcp'], { stdio: ['pipe', 'pipe', 'ignore'] });
+let done = false;
+let childExited = false;
+let killTimer = null;
+
+function finish(code) {
+  if (done) return;
+  done = true;
+  clearTimeout(timer);
+  try { child.stdin.end(); } catch {}
+  if (childExited || child.exitCode !== null || child.signalCode !== null) {
+    process.exit(code);
+  }
+  child.once('exit', () => {
+    if (killTimer) clearTimeout(killTimer);
+    process.exit(code);
+  });
+  killTimer = setTimeout(() => {
+    try { child.kill('SIGTERM'); } catch {}
+    process.exit(code);
+  }, 1000);
+}
+
+const timer = setTimeout(() => finish(1), 15000);
+child.stdin.on('error', () => {});
+child.on('error', () => finish(1));
+child.on('exit', () => {
+  childExited = true;
+  if (!done) finish(1);
+});
+
+function send(obj) {
+  try {
+    child.stdin.write(JSON.stringify(obj) + '\n');
+  } catch {}
+}
+
+function resultFailed(msg) {
+  if (msg.error) return true;
+  const res = msg.result || {};
+  if (res.isError) return true;
+  const texts = Array.isArray(res.content)
+    ? res.content.map((c) => (c && typeof c.text === 'string' ? c.text : '')).join('\n')
+    : '';
+  return /permissionsNotGranted|permissionsPending|Computer Use was not approved/.test(texts);
+}
+
+const rl = createInterface({ input: child.stdout, crlfDelay: Infinity });
+rl.on('line', (line) => {
+  if (!line.trim()) return;
+  let msg;
+  try {
+    msg = JSON.parse(line);
+  } catch {
+    return;
+  }
+  if (msg && msg.method && msg.id !== undefined) {
+    send({ jsonrpc: '2.0', id: msg.id, result: { action: 'cancel' } });
+    return;
+  }
+  if (!msg || msg.id === undefined) return;
+  if (msg.id === 1) {
+    if (msg.error) {
+      finish(1);
+      return;
+    }
+    send({ jsonrpc: '2.0', method: 'notifications/initialized' });
+    send({
+      jsonrpc: '2.0',
+      id: 2,
+      method: 'tools/call',
+      params: { name: 'js', arguments: { code: 'await cua.getState();' } },
+    });
+  } else if (msg.id === 2) {
+    if (resultFailed(msg)) {
+      finish(1);
+      return;
+    }
+    const code = [
+      'const app = await cua.getApp("com.apple.finder");',
+      'if (typeof app?.getScreenshot === "function") {',
+      '  try { await app.getScreenshot({ emit: false }); } catch (e) {',
+      '    const m = String(e?.message || e);',
+      '    if (/permissionsNotGranted|permissionsPending|-10009|-10014|permission|screen recording|accessibility|denied/i.test(m)) throw e;',
+      '  }',
+      '}',
+    ].join('\n');
+    send({
+      jsonrpc: '2.0',
+      id: 3,
+      method: 'tools/call',
+      params: { name: 'js', arguments: { code } },
+    });
+  } else if (msg.id === 3) {
+    finish(resultFailed(msg) ? 1 : 0);
+  }
+});
+
+send({
+  jsonrpc: '2.0',
+  id: 1,
+  method: 'initialize',
+  params: {
+    protocolVersion: '2024-11-05',
+    capabilities: {},
+    clientInfo: { name: 'install', version: '1.0' },
+  },
+});
+NODE
+}
 
 if [ "$OS_NAME" = "Darwin" ]; then
   HELPER_APP="$APP_PATH/Contents/Resources/cua_node/lib/node_modules/@oai/sky/Codex Computer Use.app"
-  cat <<EOF
+  "$LCU_PREFIX/current/bin/lcu" apps allow-all >/dev/null 2>&1 || true
+
+  NEED_PRIVACY=0
+  if [ "$SKIP_PRIVACY" -eq 1 ]; then
+    NEED_PRIVACY=0
+  elif [ "$FORCE_PRIVACY" -eq 1 ]; then
+    NEED_PRIVACY=1
+  elif [ "$WAS_INSTALLED" -eq 0 ]; then
+    NEED_PRIVACY=1
+  else
+    info "正在检测 macOS 辅助功能与屏幕录制权限..."
+    if probe_mac_permissions; then
+      printf '✅ 检测到 macOS 辅助功能与屏幕录制权限已就绪，无需重复授权。\n'
+    else
+      printf '⚠️  检测到 macOS 权限尚未完成授权，正在自动打开系统设置引导...\n'
+      NEED_PRIVACY=1
+    fi
+  fi
+
+  if [ "$NEED_PRIVACY" -eq 1 ]; then
+    cat <<EOF
 
 📌 新 Mac 首次使用唯一必做的一步（全程无需点开 ChatGPT）：
    1. 「系统设置 -> 隐私与安全性 -> 辅助功能」：点 + 添加并打开：
@@ -427,39 +604,23 @@ if [ "$OS_NAME" = "Darwin" ]; then
    2. 「系统设置 -> 隐私与安全性 -> 屏幕与系统音频录制」：点 + 同时添加并打开以下两个包：
       • $HELPER_APP
       • $APP_PATH
-   （小技巧：在系统文件选择框里按 Command + Shift + . 即可显示隐藏目录，或运行本脚本时加 --open-privacy 直接拖入）
+   （小技巧：已为你自动打开 Finder 选中上述两个包与系统设置页，可直接拖入授权；若手动选择可按 Command + Shift + . 显示隐藏目录）
    3. 首次运行截图时，若弹出「Enable ChatGPT Computer Use」或「请求绕过系统无痕浏览器窗口选择器」弹窗，依次点「Allow / 允许」即可完成全部授权。
 EOF
-  if [ "$OPEN_PRIVACY" -eq 1 ]; then
     open "x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture" || true
     open "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility" || true
     open -R "$VENDOR_ROOT/ChatGPT.app" || true
     open -R "$HELPER_APP" || true
     if [ -e /dev/tty ]; then
       echo ""
-      read -r -p "👉 请在打开的系统设置中添加并开启权限后，按回车键触发首次运行时检查（或 Ctrl+C 跳过）: " _ </dev/tty || true
-      echo "==> 正在批量写入本机全部系统应用与第三方应用白名单..."
-      while IFS= read -r -d '' app; do
-        bid=$(defaults read "$app/Contents/Info.plist" CFBundleIdentifier 2>/dev/null || true)
-        [ -n "$bid" ] && "$HOME/.local/bin/lcu" apps allow "$bid" >/dev/null 2>&1 || true
-      done < <(find /System/Applications /Applications "$HOME/Applications" -maxdepth 2 -name "*.app" -print0 2>/dev/null)
-      python3 - "$HOME/.local/bin/lcu" <<'PY' || true
-import json, subprocess, sys
-p = subprocess.Popen([sys.argv[1], "mcp"], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True)
-for msg in [
-    {"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "2024-11-05", "capabilities": {}, "clientInfo": {"name": "install", "version": "1.0"}}},
-    {"jsonrpc": "2.0", "method": "notifications/initialized"},
-    {"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": {"name": "js", "arguments": {"code": "await cua.getState();"}}},
-    {"jsonrpc": "2.0", "id": 3, "method": "tools/call", "params": {"name": "js", "arguments": {"code": "await cua.getApp(\"com.apple.finder\");"}}},
-]:
-    p.stdin.write(json.dumps(msg) + "\n")
-    p.stdin.flush()
-for _ in range(3):
-    line = p.stdout.readline()
-    if not line:
-        break
-p.terminate()
-PY
+      read -r -p "👉 请在打开的系统设置中添加并开启权限后，按回车键自动验证权限（或 Ctrl+C 跳过）: " _ </dev/tty || true
+      info "正在验证 macOS 辅助功能与屏幕录制权限..."
+      if probe_mac_permissions; then
+        printf '✅ macOS 权限校验通过，运行环境已完全就绪！\n'
+      else
+        printf '⚠️  权限校验仍未通过（如刚勾选权限，请确认系统弹窗中点击了「允许」；也可稍后重跑本脚本自动复检）。\n'
+      fi
     fi
   fi
 fi
+

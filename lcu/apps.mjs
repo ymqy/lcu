@@ -333,21 +333,27 @@ function parseCommand(words) {
 
 async function allowAll(_args, { home }) {
   const roots = ['/System/Applications', '/Applications', join(home ?? homedir(), 'Applications')];
+  const extraBundles = ['/System/Library/CoreServices/Finder.app'];
   const found = new Set();
+  const addBundle = (bundlePath) => {
+    const bid = bundleInfo(bundlePath)?.[0];
+    if (bid && !FORBIDDEN[bid]) found.add(bid);
+  };
   const scan = (dir, depth) => {
     if (depth > 2 || !isDirectory(dir)) return;
     for (const entry of readdirSync(dir, { withFileTypes: true })) {
       const full = join(dir, entry.name);
       if (entry.isDirectory() && entry.name.endsWith('.app')) {
-        const res = spawnSync('defaults', ['read', join(full, 'Contents/Info.plist'), 'CFBundleIdentifier'], { encoding: 'utf8' });
-        const bid = res.status === 0 ? res.stdout.trim() : '';
-        if (bid && !FORBIDDEN[bid]) found.add(bid);
+        addBundle(full);
       } else if (entry.isDirectory() && depth < 2) {
         scan(full, depth + 1);
       }
     }
   };
   for (const r of roots) scan(r, 0);
+  for (const bundlePath of extraBundles) {
+    if (isDirectory(bundlePath)) addBundle(bundlePath);
+  }
   const updated = await modify(storePath(home), (ids) => [...new Set([...ids, ...found])]);
   say(`Approved ${found.size} local apps (total ${updated.length}).`);
   return 0;
