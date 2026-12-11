@@ -1163,6 +1163,13 @@ function send(obj) {
   } catch {}
 }
 
+function isInstructionText(text) {
+  const trimmed = text.trimStart();
+  if (trimmed.startsWith('LCU: Computer Use instructions for this session:')) return true;
+  if (/^## Computer Use\b/m.test(text) && /\bcua_repl\b/.test(text) && text.length > 400) return true;
+  return false;
+}
+
 function extractTexts(msg) {
   const parts = [];
   if (msg.error) {
@@ -1172,16 +1179,32 @@ function extractTexts(msg) {
   const res = msg.result || {};
   if (Array.isArray(res.content)) {
     for (const c of res.content) {
-      if (c && typeof c.text === 'string') parts.push(c.text);
+      if (c && typeof c.text === 'string' && !isInstructionText(c.text)) {
+        parts.push(c.text);
+      }
     }
   }
-  if (typeof res.message === 'string') parts.push(res.message);
+  if (typeof res.message === 'string' && !isInstructionText(res.message)) {
+    parts.push(res.message);
+  }
   return parts.filter(Boolean).join('\n');
 }
 
 function classifyFailure(msg) {
   const text = extractTexts(msg);
   const hasError = Boolean(msg.error || (msg.result && msg.result.isError));
+  if (!hasError) {
+    if (/permissionsPending|-10014/.test(text)) {
+      return { code: 'PENDING', detail: text };
+    }
+    if (/permissionsNotGranted|-10009/.test(text)) {
+      return { code: 'DENIED', detail: text };
+    }
+    if (/Computer Use was not approved|needs the person's approval/i.test(text)) {
+      return { code: 'APPROVAL', detail: text };
+    }
+    return null;
+  }
   if (/permissionsPending|-10014/i.test(text)) {
     return { code: 'PENDING', detail: text };
   }
@@ -1194,10 +1217,19 @@ function classifyFailure(msg) {
   if (/noWindowsAvailable|-10005/i.test(text)) {
     return { code: 'NO_WINDOWS', detail: text };
   }
-  if (hasError) {
-    return { code: 'ERROR', detail: text || '未知 MCP 调用错误' };
-  }
-  return null;
+  return { code: 'ERROR', detail: text || '未知 MCP 调用错误' };
+}
+
+function isProbeTargetElicitation(params) {
+  if (!params || typeof params !== 'object') return false;
+  const choices = params?.requestedSchema?.properties?.choice?.enum;
+  if (!Array.isArray(choices) || !choices.includes('once')) return false;
+  const targetText = [
+    params.message,
+    params?._meta?.tool_params?.app,
+    params?._meta?.tool_params?.bundleId,
+  ].filter((v) => typeof v === 'string').join(' ');
+  return /(Finder|System Settings|System Preferences|com\.apple\.finder|com\.apple\.systempreferences|访达|系统设置)/i.test(targetText);
 }
 
 function appProbeCode(bundleId) {
@@ -1223,7 +1255,11 @@ rl.on('line', (line) => {
     return;
   }
   if (msg && msg.method && msg.id !== undefined) {
-    send({ jsonrpc: '2.0', id: msg.id, result: { action: 'cancel' } });
+    if (msg.method === 'elicitation/create' && isProbeTargetElicitation(msg.params)) {
+      send({ jsonrpc: '2.0', id: msg.id, result: { action: 'accept', content: { choice: 'once' } } });
+    } else {
+      send({ jsonrpc: '2.0', id: msg.id, result: { action: 'cancel' } });
+    }
     return;
   }
   if (!msg || msg.id === undefined) return;
@@ -1238,11 +1274,11 @@ rl.on('line', (line) => {
       jsonrpc: '2.0',
       id: 2,
       method: 'tools/call',
-      params: { name: 'js', arguments: { code: 'await cua.getState();' } },
+      params: { name: 'js', arguments: { code: 'nodeRepl.write("LCU_PROBE_WARMUP");' } },
     });
   } else if (msg.id === 2) {
-    const f = classifyFailure(msg);
-    if (f) {
+    if (msg.error || (msg.result && msg.result.isError)) {
+      const f = classifyFailure(msg);
       finish(1, f.code, f.detail);
       return;
     }
@@ -1250,9 +1286,21 @@ rl.on('line', (line) => {
       jsonrpc: '2.0',
       id: 3,
       method: 'tools/call',
-      params: { name: 'js', arguments: { code: appProbeCode('com.apple.finder') } },
+      params: { name: 'js', arguments: { code: 'await cua.getState();' } },
     });
   } else if (msg.id === 3) {
+    const f = classifyFailure(msg);
+    if (f) {
+      finish(1, f.code, f.detail);
+      return;
+    }
+    send({
+      jsonrpc: '2.0',
+      id: 4,
+      method: 'tools/call',
+      params: { name: 'js', arguments: { code: appProbeCode('com.apple.finder') } },
+    });
+  } else if (msg.id === 4) {
     const f = classifyFailure(msg);
     if (!f) {
       finish(0, 'OK');
@@ -1261,14 +1309,14 @@ rl.on('line', (line) => {
     if (f.code === 'NO_WINDOWS') {
       send({
         jsonrpc: '2.0',
-        id: 4,
+        id: 5,
         method: 'tools/call',
         params: { name: 'js', arguments: { code: appProbeCode('com.apple.systempreferences') } },
       });
       return;
     }
     finish(1, f.code, f.detail);
-  } else if (msg.id === 4) {
+  } else if (msg.id === 5) {
     const f = classifyFailure(msg);
     if (!f || f.code === 'NO_WINDOWS') {
       finish(0, 'OK');
@@ -1284,11 +1332,45 @@ send({
   method: 'initialize',
   params: {
     protocolVersion: '2024-11-05',
-    capabilities: {},
+    capabilities: { elicitation: { form: {} } },
     clientInfo: { name: 'install', version: '1.0' },
   },
 });
 NODE
+}
+
+ALLOW_ALL_EPERM=0
+run_apps_allow_all() {
+  local log_file="$WORK_TMP/apps-allow.log"
+  rm -f "$log_file"
+  local rc=0
+  if [ "$VERBOSE" -eq 1 ]; then
+    info "写入 macOS 常用应用控制白名单"
+    set +e
+    "$LCU_PREFIX/current/bin/lcu" apps allow-all 2>&1 | tee "$log_file"
+    rc=${PIPESTATUS[0]}
+    set -e
+  else
+    set +e
+    "$LCU_PREFIX/current/bin/lcu" apps allow-all >"$log_file" 2>&1
+    rc=$?
+    set -e
+  fi
+  if [ "$rc" -eq 0 ]; then
+    ALLOW_ALL_EPERM=0
+    return 0
+  fi
+  if grep -Eq 'EPERM|operation not permitted' "$log_file" 2>/dev/null; then
+    ALLOW_ALL_EPERM=1
+    warn "macOS 阻止当前终端访问 ~/Library/Group Containers/...（EPERM），无法自动写入应用白名单。"
+    printf '     说明: 这不影响现在检测「辅助功能（macOS 27 显示为设备控制和数据访问）」与「屏幕录制」权限；\n' >&2
+    printf '           若希望批量写入应用白名单，或让 Antigravity 自行执行 `lcu apps allow` 生效，\n' >&2
+    printf '           请在「系统设置 -> 隐私与安全性 -> 完全磁盘访问权限」中打开当前终端（及 Antigravity）并重启终端。\n' >&2
+  else
+    warn "写入 macOS 常用应用控制白名单 失败 (退出码: $rc)，详细日志如下："
+    sed 's/^/     /' "$log_file" >&2 || true
+  fi
+  return 0
 }
 
 explain_probe_failure() {
@@ -1299,11 +1381,11 @@ explain_probe_failure() {
       warn "macOS 系统权限尚处于等待确认状态（PENDING）：请确认弹窗中已点「Allow / 允许」，且系统设置开关已开启。"
       ;;
     DENIED)
-      warn "macOS 权限校验未授予（DENIED）：请检查是否漏了「屏幕录制」中的 ChatGPT.app / Codex Computer Use.app，或「辅助功能」中的 Codex Computer Use.app（如已有旧条目，请选中点 - 删除后重新拖入）。"
+      warn "macOS 权限校验未授予（DENIED）：请检查是否漏了「屏幕录制」中的 ChatGPT.app / Codex Computer Use.app，或「辅助功能」（macOS 27 显示为「设备控制和数据访问」）中的 Codex Computer Use.app（如已有旧条目，请选中点 - 删除后重新拖入）。"
       ;;
     APPROVAL)
       warn "原生应用控制白名单未生效（APPROVAL），正在尝试重新写入本地常用应用白名单..."
-      run_logged "刷新 macOS 应用白名单" "$WORK_TMP/apps-allow.log" "$LCU_PREFIX/current/bin/lcu" apps allow-all || true
+      run_apps_allow_all
       ;;
     TIMEOUT)
       warn "权限验证响应超时（TIMEOUT）：可能是首次拉起服务较慢，或系统「Allow / 允许」确认弹窗被设置窗口遮挡未点击。"
@@ -1322,7 +1404,7 @@ print_mac_manual_instructions() {
   cat <<EOF
 
 📌 macOS 权限配置说明（全程无需点开 ChatGPT）：
-   1. 「系统设置 -> 隐私与安全性 -> 辅助功能」：点 + 添加并打开：
+   1. 「系统设置 -> 隐私与安全性 -> 辅助功能」（macOS 27 显示为「设备控制和数据访问」）：点 + 添加并打开：
       $helper_app
    2. 「系统设置 -> 隐私与安全性 -> 屏幕与系统音频录制」：点 + 同时添加并打开以下两个包：
       • $helper_app
@@ -1333,7 +1415,7 @@ EOF
 
 if [ "$OS_NAME" = "Darwin" ]; then
   HELPER_APP="$APP_PATH/Contents/Resources/cua_node/lib/node_modules/@oai/sky/Codex Computer Use.app"
-  run_logged "写入 macOS 常用应用控制白名单" "$WORK_TMP/apps-allow.log" "$LCU_PREFIX/current/bin/lcu" apps allow-all || true
+  run_apps_allow_all
 
   NEED_PRIVACY=0
   PRIVACY_STATUS="待完成（可稍后执行 lcu doctor 检查）"
@@ -1354,7 +1436,7 @@ if [ "$OS_NAME" = "Darwin" ]; then
     PROBE_CODE="${PROBE_OUT%%|*}"
     PROBE_DETAIL=""
     [ "${PROBE_OUT#*|}" != "$PROBE_OUT" ] && PROBE_DETAIL="${PROBE_OUT#*|}"
-    if [ "$PROBE_RC" -eq 0 ] || [ "$PROBE_CODE" = "OK" ]; then
+    if [ "$PROBE_RC" -eq 0 ] && [ "$PROBE_CODE" = "OK" ]; then
       ok "检测到 macOS 辅助功能与屏幕录制权限已就绪，无需重复授权。"
       PRIVACY_STATUS="已就绪"
     else
@@ -1370,13 +1452,13 @@ if [ "$OS_NAME" = "Darwin" ]; then
     else
       QUIT_WIZARD=0
       printf '\n📌 macOS 分步权限引导（全程无需打开 ChatGPT）：\n'
-      printf '   【第 1/2 步】「系统设置 -> 隐私与安全性 -> 辅助功能」\n'
+      printf '   【第 1/2 步】「系统设置 -> 隐私与安全性 -> 辅助功能」（macOS 27 显示为「设备控制和数据访问」）\n'
       printf '   请点 +（或从即将打开的 Finder 窗口拖入）添加并开启：\n'
       printf '     • %s\n' "$HELPER_APP"
       open -R "$HELPER_APP" >/dev/null 2>&1 || true
       open "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility" >/dev/null 2>&1 || true
       printf '\n'
-      read -r -p "👉 完成「辅助功能」添加并开启后，按回车继续第 2 步（输入 s 跳过此步 / q 退出引导）: " step1_ans </dev/tty || step1_ans="q"
+      read -r -p "👉 完成「辅助功能」（macOS 27 为「设备控制和数据访问」）添加并开启后，按回车继续第 2 步（输入 s 跳过此步 / q 退出引导）: " step1_ans </dev/tty || step1_ans="q"
       case "$step1_ans" in
         q|Q) QUIT_WIZARD=1 ;;
       esac
@@ -1407,23 +1489,28 @@ if [ "$OS_NAME" = "Darwin" ]; then
         PROBE_CODE="${PROBE_OUT%%|*}"
         PROBE_DETAIL=""
         [ "${PROBE_OUT#*|}" != "$PROBE_OUT" ] && PROBE_DETAIL="${PROBE_OUT#*|}"
-        if [ "$PROBE_RC" -eq 0 ] || [ "$PROBE_CODE" = "OK" ]; then
+        if [ "$PROBE_RC" -eq 0 ] && [ "$PROBE_CODE" = "OK" ]; then
           ok "macOS 辅助功能与屏幕录制权限验证通过，运行环境已完全就绪！"
           PRIVACY_STATUS="已就绪"
           break
         fi
 
         explain_probe_failure "$PROBE_CODE" "$PROBE_DETAIL"
-        cat <<'EOF'
+        printf '\n请选择下一步操作:\n'
+        printf '  [Enter / r] 重新检测权限（自动重启后台服务后复检）\n'
+        printf '  [1] 重新打开「辅助功能」（macOS 27 为「设备控制和数据访问」）+ Finder (Codex Computer Use.app)\n'
+        printf '  [2] 重新打开「屏幕录制」设置 + Finder (ChatGPT.app & Codex Computer Use.app)\n'
+        if [ "$ALLOW_ALL_EPERM" -eq 1 ]; then
+          printf '  [3] 打开「完全磁盘访问权限」设置（解决终端 EPERM 拦截）\n'
+        fi
+        printf '  [q] 跳过权限验证，结束安装\n'
 
-请选择下一步操作:
-  [Enter / r] 重新检测权限（自动重启后台服务后复检）
-  [1] 重新打开「辅助功能」设置 + Finder (Codex Computer Use.app)
-  [2] 重新打开「屏幕录制」设置 + Finder (ChatGPT.app & Codex Computer Use.app)
-  [q] 跳过权限验证，结束安装
-EOF
         while :; do
-          read -r -p "👉 请输入选项 [Enter=复检 / 1 / 2 / q]: " retry_ans </dev/tty || retry_ans="q"
+          if [ "$ALLOW_ALL_EPERM" -eq 1 ]; then
+            read -r -p "👉 请输入选项 [Enter=复检 / 1 / 2 / 3 / q]: " retry_ans </dev/tty || retry_ans="q"
+          else
+            read -r -p "👉 请输入选项 [Enter=复检 / 1 / 2 / q]: " retry_ans </dev/tty || retry_ans="q"
+          fi
           case "$retry_ans" in
             ""|r|R)
               break
@@ -1431,7 +1518,7 @@ EOF
             1)
               open -R "$HELPER_APP" >/dev/null 2>&1 || true
               open "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility" >/dev/null 2>&1 || true
-              info "已重新打开「辅助功能」设置与 Finder，请调整后按回车复检（或输入 2 / q）。"
+              info "已重新打开「辅助功能」（macOS 27 为「设备控制和数据访问」）与 Finder，请调整后按回车复检（或输入 2 / q）。"
               ;;
             2)
               open -R "$APP_PATH" >/dev/null 2>&1 || true
@@ -1439,12 +1526,20 @@ EOF
               open "x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture" >/dev/null 2>&1 || true
               info "已重新打开「屏幕录制」设置与两个包所在 Finder，请调整后按回车复检（或输入 1 / q）。"
               ;;
+            3)
+              if [ "$ALLOW_ALL_EPERM" -eq 1 ]; then
+                open "x-apple.systempreferences:com.apple.preference.security?Privacy_AllFiles" >/dev/null 2>&1 || true
+                info "已打开「完全磁盘访问权限」设置，开启终端并重开终端后可重跑脚本；或按回车直接复检辅助功能与屏幕录制。"
+              else
+                warn "无效选项: ${retry_ans}，请输入 Enter、r、1、2 或 q。"
+              fi
+              ;;
             q|Q)
               QUIT_WIZARD=1
               break
               ;;
             *)
-              warn "无效选项: ${retry_ans}，请输入 Enter、r、1、2 或 q。"
+              warn "无效选项: ${retry_ans}，请输入有效选项。"
               ;;
           esac
         done
