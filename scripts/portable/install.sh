@@ -82,6 +82,10 @@ usage() {
   # 启用 Chrome 支持并输出详细日志
   curl -fsSL https://github.com/ymqy/lcu/releases/latest/download/install.sh | bash -s -- --chrome --verbose
 
+  # 快速仅更新 LCU（跳过 ChatGPT 运行时检测）/ 彻底无痕卸载
+  curl -fsSL https://github.com/ymqy/lcu/releases/latest/download/install.sh | bash -s -- --skip-app
+  curl -fsSL https://github.com/ymqy/lcu/releases/latest/download/uninstall.sh | bash
+
   # 本机已安装官方 ChatGPT.app 时原地复用（省去大包下载），或通过代理/固定版本安装
   curl -fsSL https://github.com/ymqy/lcu/releases/latest/download/install.sh | bash -s -- --use-system-app
   GH_PROXY="https://ghfast.top/" curl -fsSL https://ghfast.top/https://github.com/ymqy/lcu/releases/latest/download/install.sh | bash
@@ -1340,6 +1344,7 @@ NODE
 }
 
 ALLOW_ALL_EPERM=0
+APP_ALLOWLIST_STATUS="未检查"
 run_apps_allow_all() {
   local log_file="$WORK_TMP/apps-allow.log"
   rm -f "$log_file"
@@ -1357,16 +1362,25 @@ run_apps_allow_all() {
     set -e
   fi
   if [ "$rc" -eq 0 ]; then
+    local approved_note
+    approved_note="$(grep -m1 '^Approved ' "$log_file" 2>/dev/null | sed 's/[[:space:]]*$//' || true)"
     ALLOW_ALL_EPERM=0
+    APP_ALLOWLIST_STATUS="已就绪${approved_note:+ ($approved_note)}"
+    ok "已更新 macOS 常用应用控制白名单${approved_note:+ ($approved_note)}"
     return 0
   fi
   if grep -Eq 'EPERM|operation not permitted' "$log_file" 2>/dev/null; then
     ALLOW_ALL_EPERM=1
+    APP_ALLOWLIST_STATUS="未写入（当前终端缺少完全磁盘访问权限）"
     warn "macOS 阻止当前终端访问 ~/Library/Group Containers/...（EPERM），无法自动写入应用白名单。"
     printf '     说明: 这不影响现在检测「辅助功能（macOS 27 显示为设备控制和数据访问）」与「屏幕录制」权限；\n' >&2
-    printf '           若希望批量写入应用白名单，或让 Antigravity 自行执行 `lcu apps allow` 生效，\n' >&2
-    printf '           请在「系统设置 -> 隐私与安全性 -> 完全磁盘访问权限」中打开当前终端（及 Antigravity）并重启终端。\n' >&2
+    printf '           若希望批量写入应用白名单，或让 Antigravity 自行执行 `lcu apps allow` 生效，请按下面步骤操作：\n' >&2
+    printf '           1) 打开「系统设置 -> 隐私与安全性 -> 完全磁盘访问权限」（可运行）:\n' >&2
+    printf '              open "x-apple.systempreferences:com.apple.preference.security?Privacy_AllFiles"\n' >&2
+    printf '           2) 开启当前终端（以及 Antigravity，如有使用）开关，完全退出并重启终端；\n' >&2
+    printf '           3) 重开终端后运行: lcu apps allow-all\n' >&2
   else
+    APP_ALLOWLIST_STATUS="写入失败（可稍后运行 lcu apps allow-all 重试）"
     warn "写入 macOS 常用应用控制白名单 失败 (退出码: $rc)，详细日志如下："
     sed 's/^/     /' "$log_file" >&2 || true
   fi
@@ -1455,6 +1469,7 @@ if [ "$OS_NAME" = "Darwin" ]; then
       printf '   【第 1/2 步】「系统设置 -> 隐私与安全性 -> 辅助功能」（macOS 27 显示为「设备控制和数据访问」）\n'
       printf '   请点 +（或从即将打开的 Finder 窗口拖入）添加并开启：\n'
       printf '     • %s\n' "$HELPER_APP"
+      printf '   （提示：弹窗中可按 Command + Shift + . 显示隐藏目录；若之前添加过旧版本，请先选中点 - 移除后重加）\n'
       open -R "$HELPER_APP" >/dev/null 2>&1 || true
       open "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility" >/dev/null 2>&1 || true
       printf '\n'
@@ -1566,9 +1581,17 @@ fi
 printf '   • AI 客户端:    %s\n' "$AGENT_SUMMARY"
 if [ "$OS_NAME" = "Darwin" ]; then
   printf '   • macOS 权限:   %s\n' "$PRIVACY_STATUS"
+  printf '   • 应用白名单:   %s\n' "$APP_ALLOWLIST_STATUS"
 fi
 printf '\n💡 后续提示:\n'
 if [ "$RUNTIME_ONLY" -eq 0 ]; then
   printf '   • 请完全退出并重启已配置的 AI 客户端 / CLI 会话，使 LCU MCP 工具生效。\n'
 fi
-printf '   • 如需补充 Chrome 控制或重跑权限诊断: lcu setup --chrome / lcu doctor\n'
+if [ "$OS_NAME" = "Darwin" ] && [ "$ALLOW_ALL_EPERM" -eq 1 ]; then
+  printf '   • 解除白名单 EPERM 拦截: 打开「完全磁盘访问权限」并重启当前终端（及 Antigravity）后再补写白名单:\n'
+  printf '     open "x-apple.systempreferences:com.apple.preference.security?Privacy_AllFiles"\n'
+  printf '     lcu apps allow-all\n'
+fi
+printf '   • 扩展能力与自检: lcu setup --chrome / lcu setup --audio / lcu doctor\n'
+printf '   • 日常更新:       lcu update（仅更新 LCU）或重跑本在线脚本（同步更新 ChatGPT 运行时与 LCU）\n'
+printf '   • 彻底卸载:       curl -fsSL %s/releases/latest/download/uninstall.sh | bash\n' "${LCU_REPO_URL%/}"
