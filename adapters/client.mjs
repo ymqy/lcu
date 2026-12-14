@@ -613,11 +613,38 @@ export const NATIVE_PIPE_FAILURE = 'Sky Computer Use native pipe startup failed'
 export const APP_UPDATED_RESTART_TEXT = 'The ChatGPT app was updated, so LCU restarted computer use; kernel reset ' +
   '(the JavaScript session was reset and its variables are gone), rerun your request, starting by getting the app again';
 
-/** The tool error a call gets when the restart after an app update could not start a fresh original server. */
-export function restartFailedResult(error) {
+/**
+ * Returned, as a tool error, for each `js` call that found the original server had exited on its own and made the
+ * shared client start a fresh one. The call itself never reached a server: it is not retried.
+ */
+export const UPSTREAM_EXITED_RESTART_TEXT = 'The original computer-use server exited unexpectedly, so LCU restarted ' +
+  'computer use; kernel reset (the JavaScript session was reset and its variables are gone), rerun your request, ' +
+  'starting by getting the app again';
+
+/** At most this many restarts after the original server exited on its own, within UPSTREAM_EXIT_RESTART_WINDOW_MS. */
+export const UPSTREAM_EXIT_RESTART_LIMIT = 3;
+export const UPSTREAM_EXIT_RESTART_WINDOW_MS = 10 * 60_000;
+
+/** Why a relay restarted its original server: the selected app updated, or the server exited on its own. */
+const RESTART_SUBJECT = {
+  app_updated: 'The ChatGPT app was updated',
+  upstream_exited: 'The original computer-use server exited unexpectedly',
+};
+
+/** The tool error a call gets when a restart (after an app update by default) could not start a fresh original server. */
+export function restartFailedResult(error, cause = 'app_updated') {
   const detail = String(error instanceof Error ? error.message : error).split('\n')[0].slice(0, 300);
-  return { isError: true, content: [{ type: 'text', text: 'The ChatGPT app was updated, and LCU could not restart ' +
-    `computer use (${detail}); restart the LCU MCP server, then rerun your request` }] };
+  return { isError: true, content: [{ type: 'text', text: `${RESTART_SUBJECT[cause] ?? RESTART_SUBJECT.app_updated}, ` +
+    `and LCU could not restart computer use (${detail}); restart the LCU MCP server, then rerun your request` }] };
+}
+
+/** The tool error a call gets while restarts after the original server exited on its own are paused. */
+export function upstreamExitLimitedResult(restarts, windowMs, logPath) {
+  const minutes = Math.max(1, Math.round(windowMs / 60_000));
+  const where = logPath ? ` See the diagnostic log at ${logPath}.` : '';
+  return { isError: true, content: [{ type: 'text', text: `The original computer-use server exited ${restarts + 1} ` +
+    `times within ${minutes} minute${minutes === 1 ? '' : 's'}, so LCU stopped restarting it; computer use is unavailable. Restart the LCU ` +
+    `MCP server, then rerun your request.${where}` }] };
 }
 
 /** True when a tool call outcome (`{result}` or `{error}`) carries the original native pipe startup failure. */
@@ -847,10 +874,18 @@ export async function callOutcome(call) {
  * replaces selectedAppBuild of `command` for the app-update restart (createAppUpdateRestart).
  * `stripBrowserComplete` (a host that cannot act on `::browser-complete`) lists `js` through
  * stripBrowserCompleteDescriptor, with the sections of the app each original server starts from.
+ *
+ * An original server that exits on its own (not closed by this client) is reported once as `upstream_exit` and
+ * left in place, marked exited. The next call finds it so and starts a fresh one (recoverExited): a `js` call
+ * returns UPSTREAM_EXITED_RESTART_TEXT instead of running, as after an app update, while `js_reset` runs on the
+ * fresh server. A turn end for the exited server is not sent anywhere: its turn hooks went with it. At most
+ * `exitRestartLimit` such restarts run within `exitRestartWindowMs`; past that, calls get
+ * upstreamExitLimitedResult until the window frees a slot.
  */
 export function createCuaClient({
   command, cwd, env, onElicitation, allowedOrigins = [], adapter = 'client', log = openDiagnosticLog({ adapter }),
   appBuild, stripBrowserComplete = false,
+  exitRestartLimit = UPSTREAM_EXIT_RESTART_LIMIT, exitRestartWindowMs = UPSTREAM_EXIT_RESTART_WINDOW_MS, now = Date.now,
 }) {
   if (!Array.isArray(command) || command.length === 0 || command.some(part => typeof part !== 'string' || !part)) {
     throw new TypeError('command must be a nonempty argv array');
@@ -875,15 +910,20 @@ export function createCuaClient({
   const baseEnv = env ?? process.env;
   const restarts = createAppUpdateRestart({ log,
     build: appBuild ?? (() => selectedAppBuild(command, { cwd, env: baseEnv })) });
-  // The current original server: { client, transport, stderr, generation, controlSocketPath, taskCompletionSections }.
+  // The current original server: { client, transport, stderr, generation, number, controlSocketPath,
+  // taskCompletionSections, pid, started, ready, closing, exited, recovery }. `closing`: this client is closing it;
+  // `exited`: it exited on its own once ready; `recovery`: the restart that replaces it after that.
   let link;
   let children = 0;
   let connected = false;
   let closed = false;
   let tools;
-  // While a restart replaces `link`, and the reason the last one could not start a fresh server.
+  // While a restart replaces `link`, and the reason (and its cause) the last one could not start a fresh server.
   let restarting;
   let restartFailure;
+  let restartFailureCause;
+  // Start times of the restarts after an exit within the last exitRestartWindowMs, oldest first.
+  const exitRestarts = [];
   const approvals = createApprovalGate();
   const callSignals = new Set();
   const calls = createCallTracker(log);
@@ -934,7 +974,18 @@ export function createCuaClient({
       capabilities: { elicitation: {} },
     });
     client.setRequestHandler(ElicitRequestSchema, elicitationHandler);
-    return { client, transport, stderr, generation, controlSocketPath, taskCompletionSections };
+    const next = { client, transport, stderr, generation, number: children, controlSocketPath, taskCompletionSections,
+      started: now(), ready: false, closing: false };
+    // The SDK calls this once the process has exited and its pipes are closed (so `stderr` holds its last lines),
+    // before it fails the requests still waiting on it. A start that fails reports itself (start); a close this
+    // client began is not an exit.
+    client.onclose = () => {
+      if (next.closing || !next.ready || next.exited) return;
+      next.exited = { at: now() };
+      log.event('upstream_exit', { generation: next.number, ...(next.pid ? { pid: next.pid } : {}),
+        uptime_ms: next.exited.at - next.started, has_stderr: Boolean(stderr.tail()) });
+    };
+    return next;
   }
 
   /** Connect `next` and list its tools; on failure it is closed and the error carries its last stderr lines. */
@@ -944,14 +995,17 @@ export function createCuaClient({
     try {
       await next.client.connect(next.transport, { timeout: CONNECT_TIMEOUT_MS });
       reported = true;
+      next.pid = next.transport.pid ?? undefined;
       log.event('upstream_connect', { ms: Date.now() - started, ok: true });
       const listed = await next.client.listTools(undefined, { timeout: CONNECT_TIMEOUT_MS });
       const found = listed.tools.filter(tool => MODEL_TOOLS.has(tool.name));
       if (found.length !== MODEL_TOOLS.size) throw new Error('Original CUA js/js_reset tools are missing');
+      next.ready = true;
       return stripBrowserComplete
         ? found.map(tool => stripBrowserCompleteDescriptor(tool, next.taskCompletionSections, { log })) : found;
     } catch (error) {
       if (!reported) log.event('upstream_connect', { ms: Date.now() - started, ok: false });
+      next.closing = true;
       await next.client.close().catch(() => {});
       const output = next.stderr.tail();
       if (output && error instanceof Error && !error.message.includes(output)) {
@@ -963,15 +1017,17 @@ export function createCuaClient({
 
   // Close the old server (its LCU lifetime host runs its own exit cleanup), then start and connect a fresh one.
   // The old trusted worker is gone with it, as after js_reset, so turns that ran js on it get fresh upstream ids.
-  function restartUpstream() {
+  // `cause` is `app_updated` (createAppUpdateRestart) or `upstream_exited` (recoverExited).
+  function restartUpstream(cause = 'app_updated') {
     restarting ??= (async () => {
       const old = link;
       connected = false;
       link = undefined;
+      if (old) old.closing = true;
       try {
         await old?.client.close();
       } catch { /* the old server is being replaced */ }
-      log.event('upstream_close', { cause: 'app_updated' });
+      log.event('upstream_close', { cause });
       await workerTurns.reset(async () => {});
       try {
         if (closed) throw new Error('LCU is closing');
@@ -981,10 +1037,46 @@ export function createCuaClient({
         connected = true;
       } catch (error) {
         restartFailure = error;
+        restartFailureCause = cause;
         throw error;
       }
     })().finally(() => { restarting = undefined; });
     return restarting;
+  }
+
+  /**
+   * Replace `dead`, the current server that exited on its own; concurrent callers share one restart. Resolves to
+   * `{ok, result}`: `ok` once a fresh server runs, with UPSTREAM_EXITED_RESTART_TEXT for a `js` call, otherwise
+   * the tool error to return (the restart failed, or restarts are paused by the limit).
+   */
+  function recoverExited(dead) {
+    if (!dead.recovery) {
+      const started = now();
+      while (exitRestarts.length && started - exitRestarts[0] >= exitRestartWindowMs) exitRestarts.shift();
+      if (exitRestarts.length >= exitRestartLimit) {
+        // Not kept: a later call retries once the window frees a slot.
+        if (!dead.limited) {
+          dead.limited = true;
+          log.event('upstream_restart', { cause: 'upstream_exited', outcome: 'limited', restarts: exitRestarts.length,
+            window_ms: exitRestartWindowMs });
+        }
+        return Promise.resolve({ ok: false,
+          result: upstreamExitLimitedResult(exitRestarts.length, exitRestartWindowMs, log.path) });
+      }
+      exitRestarts.push(started);
+      log.event('upstream_restart_start', { cause: 'upstream_exited' });
+      dead.recovery = (async () => {
+        try {
+          await restartUpstream('upstream_exited');
+        } catch (error) {
+          log.event('upstream_restart', { cause: 'upstream_exited', ms: now() - started, outcome: 'error' });
+          return { ok: false, result: restartFailedResult(error, 'upstream_exited') };
+        }
+        log.event('upstream_restart', { cause: 'upstream_exited', ms: now() - started, outcome: 'ok' });
+        return { ok: true, result: { isError: true, content: [{ type: 'text', text: UPSTREAM_EXITED_RESTART_TEXT }] } };
+      })();
+    }
+    return dead.recovery.then(outcome => structuredClone(outcome));
   }
 
   const settled = () => restarting?.catch(() => {});
@@ -1035,11 +1127,22 @@ export function createCuaClient({
       sessionId, turnId, toolCallId, itemId, threadId, threadSource,
       chatgptConversationId, model, reasoningEffort, metadata, signal,
     } = {}) {
-      await settled();
+      // The server this call was issued to; another call may begin replacing it before this one resumes.
+      const observed = link;
+      // A restart another call began between the wait and the checks below would leave no server to check.
+      do await settled(); while (restarting);
       if (!connected && !restartFailure) throw new Error('LCU is not connected');
       if (!MODEL_TOOLS.has(name)) throw new Error(`Tool is reserved for host use: ${name}`);
       if (!sessionId || !turnId) throw new Error('A real host session and active turn are required');
-      if (!connected) return restartFailedResult(restartFailure);
+      if (!connected) return restartFailedResult(restartFailure, restartFailureCause);
+      // The server exited since the last call: nothing reached it, so a `js` call reports the reset instead of
+      // running on a fresh kernel without its bindings; `js_reset` asks for exactly that, so it goes ahead. A call
+      // issued to it while another call's restart replaced it shares that restart's outcome.
+      const exited = link.exited ? link : observed?.exited && observed.recovery ? observed : undefined;
+      if (exited) {
+        const recovered = await recoverExited(exited);
+        if (!recovered.ok || name === 'js') return recovered.result;
+      }
       const timeout = callTimeout(name, args);
       // Before the metadata below, so a reset call already carries its turn's fresh id.
       if (name === 'js_reset') {
@@ -1066,7 +1169,10 @@ export function createCuaClient({
       // js_reset's turn ends above can overlap a restart another call started.
       await settled();
       const current = link;
-      if (!current) return restartFailedResult(restartFailure ?? new Error('the original CUA server is not running'));
+      if (!current) {
+        return restartFailedResult(restartFailure ?? new Error('the original CUA server is not running'),
+          restartFailureCause);
+      }
       if (signal) callSignals.add(signal);
       try {
         return await calls.track(name, { timeout_ms: args?.timeout_ms, signal }, async () => {
@@ -1080,7 +1186,17 @@ export function createCuaClient({
           const replaced = name === 'js'
             ? await restarts.afterJs(current.generation, outcome, restartUpstream) : undefined;
           if (replaced) return replaced;
-          if ('error' in outcome) throw outcome.error;
+          if ('error' in outcome) {
+            // The server exited under this call (its own error, not one this client caused by closing it): say so,
+            // with its last stderr lines as a failed start does. The next call starts a fresh one.
+            if (current.exited && outcome.error instanceof Error) {
+              const output = current.stderr.tail();
+              outcome.error.message += '\nThe original CUA MCP process exited during this call; LCU starts a fresh ' +
+                'one at the next call, which resets the JavaScript session.' +
+                (output ? `\nOriginal CUA MCP process stderr (last lines):\n${output}` : '');
+            }
+            throw outcome.error;
+          }
           return outcome.result;
         });
       } finally {
@@ -1088,10 +1204,18 @@ export function createCuaClient({
       }
     },
     async turnEnded({ sessionId, turnId, event = 'Stop' }) {
-      await settled();
+      do await settled(); while (restarting);
       if (!connected) return;
       if (!sessionId || !turnId || !['Stop', 'Interrupt', 'SubagentStop'].includes(event)) {
         throw new Error('Invalid original CUA lifecycle event');
+      }
+      // The exited server took this turn's hooks and pending data with it, so there is nothing left to end: the
+      // turn is recorded as dropped, not reported as ended, and the next call starts a fresh server.
+      if (link.exited) {
+        log.event('turn_end', { hook_event: event, sky_hook: workerTurns.skyHook(sessionId, turnId), ms: 0,
+          outcome: 'dropped', cause: 'upstream_exited' });
+        workerTurns.ended(sessionId, turnId);
+        return undefined;
       }
       const result = await endTurnUpstream(sessionId, workerTurns.upstreamId(sessionId, turnId), event,
         { sky_hook: workerTurns.skyHook(sessionId, turnId) });
@@ -1146,6 +1270,7 @@ export function createCuaClient({
       await settled();
       const wasConnected = connected;
       connected = false;
+      if (link) link.closing = true;
       try { await link?.client.close(); }
       finally {
         if (wasConnected) log.event('upstream_close');

@@ -41,6 +41,11 @@ server.setRequestHandler(CallToolRequestSchema, async request => {
     return { isError: true, content: [{ type: 'text', text: `Error: ${FAILURE}` }] };
   }
   if (name === 'js' && args.code === 'pipe-throw') throw new Error(FAILURE);
+  // The original server exiting on its own in the middle of a call, after a last line on stderr.
+  if (name === 'js' && args.code === 'crash') {
+    process.stderr.write('fixture: original server crashed\n', () => process.exit(1));
+    return new Promise(() => {});
+  }
   return { content: [{ type: 'text', text: name === 'js' ? `${process.pid}:${args.code}` : name }] };
 });
 

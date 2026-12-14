@@ -225,6 +225,32 @@ test('a failed turn end is retried before the next call and refuses calls while 
   });
 });
 
+test('an original server that exits mid-call is restarted by the next call, and its pending turn does not block calls', unix, async () => {
+  await withRelay(async ({ client, hook, js, entries }) => {
+    const jsCalls = (code) => entries().filter(entry => entry.name === 'js' && entry.args?.code === code);
+    await hook('SessionStart', 'crash-conv');
+    assert.deepEqual(await js('one', 'crash-conv'), ['one']);
+    const call = (code) => client.callTool({ name: 'js', arguments: { code },
+      _meta: { [CONVERSATION_ID_META]: 'crash-conv' } });
+    // The call the server exits under fails.
+    await assert.rejects(call('crash'), /Connection closed[\s\S]*exited during this call/);
+    // The turn ends while the server is gone: dropped, so it is not left pending for the next call.
+    await hook('Stop', 'crash-conv', { terminationReason: 'ERROR' });
+    await hook('PreInvocation', 'crash-conv', { invocationNum: 0 });
+    // The next call starts a fresh server and reports the reset without running.
+    const notice = await call('two');
+    assert.equal(notice.isError, true);
+    assert.match(notice.content.map(item => item.text).join('\n'),
+      /original computer-use server exited unexpectedly, so LCU restarted computer use; kernel reset/);
+    assert.doesNotMatch(notice.content.map(item => item.text).join('\n'), /still finishing the previous turn/);
+    assert.equal(jsCalls('two').length, 0);
+    // The call after that runs.
+    assert.deepEqual(await js('three', 'crash-conv'), ['three']);
+    // No turn end went to the exited server, nor to the fresh one for the dropped turn.
+    assert.equal(entries().some(entry => entry.name === 'turn_ended'), false);
+  });
+});
+
 test('native-app elicitation forwards form when supported and falls back to `lcu apps allow` hint on cancel', unix, async () => {
   // 1. Host advertises form elicitation and answers with a choice -> mapped cleanly, no hint.
   const seenForms = [];

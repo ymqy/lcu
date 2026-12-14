@@ -199,6 +199,11 @@ server.setRequestHandler(CallToolRequestSchema, async request => {
     });
     return { content: [{ type: 'text', text: native || piOrigin ? JSON.stringify(decision) : decision.action }] };
   }
+  // The original server exiting on its own in the middle of a call.
+  if (name === 'js' && args?.code === 'crash') {
+    process.stderr.write('fixture: original server crashed\n', () => process.exit(1));
+    return new Promise(() => {});
+  }
   if (name === 'js' && args?.code === 'audio') {
     return { content: [{ type: 'audio', data: 'AAAA', mimeType: 'audio/wav' }] };
   }
